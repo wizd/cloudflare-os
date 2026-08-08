@@ -1,0 +1,64 @@
+# Cloudflare OS — Docker Compose / Coolify self-hosting.
+#
+# Plain Docker:
+#   cp .env.example .env   # set PUBLIC_BASE_URL
+#   docker compose up -d --build
+#   open http://localhost:8787
+#
+# Coolify:
+#   New Resource → Docker Compose → point at this file.
+#   Coolify fills SERVICE_URL_OS_8787; the entrypoint copies it to PUBLIC_BASE_URL
+#   unless you override PUBLIC_BASE_URL in the Coolify UI.
+#
+# Full guide: docs/self-hosting.md
+
+services:
+  os:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Chromium (PDF export) needs more than Docker's default 64MB /dev/shm.
+    shm_size: "1gb"
+    environment:
+      # Coolify magic: generates a public URL and routes Traefik → container :8787.
+      # Harmless when running plain `docker compose` (left empty).
+      SERVICE_URL_OS_8787: /
+      # Public origin used for gatekeeper OAuth redirect URIs. Override in Coolify /
+      # .env when you attach a custom domain. The image entrypoint falls back to
+      # SERVICE_URL_OS_8787 when this is empty.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      # Comma-separated usernames that get the /admin panel after they sign up.
+      ADMINS: ${ADMINS:-admin}
+      # Optional: OAuth sign-in allowlist (see docs/oauth-signin.md).
+      # AUTH_GATEKEEPERS: ${AUTH_GATEKEEPERS:-}
+      # DISABLE_PASSWORD_AUTH: ${DISABLE_PASSWORD_AUTH:-}
+      # Gatekeeper OAuth app credentials (only needed when enabling that connector):
+      # GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      # GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      # GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      # GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+    volumes:
+      # Durable Objects (SQLite), KV, and R2 local state. Keep this volume backed up.
+      - os-data:/data
+    ports:
+      # Published for plain Docker. Coolify / Traefik use `expose` + SERVICE_URL_*;
+      # having both is fine — Coolify ignores host port mapping when proxying.
+      - "${PORT:-8787}:8787"
+    expose:
+      - "8787"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+
+volumes:
+  os-data:

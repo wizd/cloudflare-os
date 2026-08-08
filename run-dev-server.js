@@ -6,16 +6,37 @@
 // Flags:
 //   --use-workers-ai-binding   Include the Workers AI binding in
 //                               workshop-backend (requires Cloudflare login).
+//   --serve-frontend-assets    Serve the pre-built frontend from the backend Worker
+//                               (used by `pnpm run-local` and Docker self-hosting).
+//   --ip <address>             Bind wrangler to this IP (default: wrangler's localhost).
+//                               Use `0.0.0.0` for Docker / Coolify.
+//   --persist-to <dir>         Persist Durable Object / KV / R2 state under this
+//                               directory (wrangler default: `.wrangler/state`).
+//   --no-watch                 Build gatekeeper UI once, then skip file watchers
+//                               (intended for containerized / production-like serving).
 //
 // Env:
 //   VITE_BACKEND_HOST=localhost:9000  Also pass --port 9000 to wrangler dev.
+//   PUBLIC_BASE_URL                   Public origin (scheme + host). Seeds each
+//                                     gatekeeper's BASE_URL and context sharingDomain.
+//   ADMINS                            Comma-separated (or JSON array) admin usernames.
+//                                     Defaults to `admin`.
 
 import { existsSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "jsonc-parser";
-import { getWranglerPortFromBackendHost } from "./scripts/dev-server-config.js";
+import {
+  getWranglerPortFromBackendHost,
+  getFlagValue,
+  hasFlag,
+  parseAdmins,
+  gatekeeperShortName,
+  gatekeeperBaseUrl,
+  sharingDomainFromPublicBaseUrl,
+  buildWranglerDevArgs,
+} from "./scripts/dev-server-config.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PACKAGES_DIR = join(ROOT, "packages");
@@ -43,7 +64,20 @@ function loadDevVars() {
 }
 loadDevVars();
 
-const useWorkersAi = process.argv.includes("--use-workers-ai-binding");
+const argv = process.argv.slice(2);
+const useWorkersAi = hasFlag(argv, "--use-workers-ai-binding");
+const serveFrontendAssets = hasFlag(argv, "--serve-frontend-assets");
+const noWatch = hasFlag(argv, "--no-watch");
+
+let ip;
+let persistTo;
+try {
+  ip = getFlagValue(argv, "--ip");
+  persistTo = getFlagValue(argv, "--persist-to");
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
 
 // Generate the format blueprint module before Wrangler tries to bundle the backend. The output is
 // gitignored, so it will not exist on a clean checkout.
@@ -52,11 +86,6 @@ execFileSync(
   [join(WORKSHOP_BACKEND_DIR, "scripts", "build-format-blueprints.mjs")],
   { stdio: "inherit", cwd: WORKSHOP_BACKEND_DIR },
 );
-
-// In `run-local` mode the backend serves the pre-built frontend bundle as static assets (there is no
-// Vite dev server). In normal dev mode we leave assets unconfigured so the frontend is served by
-// Vite on :3000 and no `vite build` is required to start the dev server.
-const serveFrontendAssets = process.argv.includes("--serve-frontend-assets");
 
 // ---------------------------------------------------------------------------
 // Discover gatekeeper packages.
@@ -86,8 +115,12 @@ const gatekeepers = findGatekeepers(PACKAGES_DIR);
 // wiring it needs is a sharingDomain in its binding props (see below).
 const CONTEXT_GATEKEEPER_NAME = "gatekeeper-context";
 
+const publicBaseUrl = process.env.PUBLIC_BASE_URL?.trim() || null;
+const contextSharingDomain = sharingDomainFromPublicBaseUrl(publicBaseUrl);
+
 // Rebuild each gatekeeper's generated UI (src/generated/*) on source change so edits show up on
-// reload; wrangler dev's `watch_dir: src` then re-bundles the worker.
+// reload; wrangler dev's `watch_dir: src` then re-bundles the worker. With `--no-watch` (Docker /
+// Coolify) we still do the one-shot builds so generated assets exist, but skip the watchers.
 const devWatchers = [];
 let stoppingDevWatchers = false;
 
@@ -106,18 +139,22 @@ for (const gk of gatekeepers) {
   if (existsSync(join(gk.dir, "src", "configurator"))) {
     const script = join(ROOT, "scripts", "build-gatekeeper-configurator.mjs");
     execFileSync(process.execPath, [script, gk.dir, "--quiet"], { stdio: "inherit", cwd: ROOT });
-    spawnDevWatcher(
-      `configurator UI watcher for ${gk.name}`,
-      process.execPath,
-      [script, gk.dir, "--watch", "--quiet"],
-    );
+    if (!noWatch) {
+      spawnDevWatcher(
+        `configurator UI watcher for ${gk.name}`,
+        process.execPath,
+        [script, gk.dir, "--watch", "--quiet"],
+      );
+    }
   }
 
   // Single-file app UI (Vite bundle written to src/generated/app.txt by build-app.mjs).
   if (existsSync(join(gk.dir, "build-app.mjs"))) {
     const script = join(gk.dir, "build-app.mjs");
     execFileSync(process.execPath, [script], { stdio: "inherit", cwd: gk.dir });
-    spawnDevWatcher(`app UI watcher for ${gk.name}`, process.execPath, [script, "--watch"]);
+    if (!noWatch) {
+      spawnDevWatcher(`app UI watcher for ${gk.name}`, process.execPath, [script, "--watch"]);
+    }
   }
 }
 
@@ -198,10 +235,10 @@ for (const gk of gatekeepers) {
   const srcPath = join(gk.dir, "wrangler.jsonc");
   const config = parse(readFileSync(srcPath, "utf8"));
   config.build = { ...config.build, cwd: gk.dir };
+  config.vars = config.vars || {};
 
   const shared = SHARED_GATEKEEPER_CREDS[gk.name];
   if (shared && process.env[shared.id] && process.env[shared.secret]) {
-    config.vars = config.vars || {};
     if (config.vars.CLIENT_ID === undefined) config.vars.CLIENT_ID = process.env[shared.id];
     if (config.vars.CLIENT_SECRET === undefined) config.vars.CLIENT_SECRET = process.env[shared.secret];
   }
@@ -210,9 +247,15 @@ for (const gk of gatekeepers) {
   // `"false"` in wrangler.jsonc without editing it.
   for (const name of PASSTHROUGH_GATEKEEPER_VARS[gk.name] ?? []) {
     if (process.env[name] !== undefined) {
-      config.vars = config.vars || {};
       config.vars[name] = process.env[name];
     }
+  }
+
+  // Self-hosting / public origin: seed each gatekeeper's OAuth BASE_URL from PUBLIC_BASE_URL
+  // (same contract as the production release manifest). Leave any BASE_URL already committed
+  // in the gatekeeper's wrangler.jsonc alone.
+  if (config.vars.BASE_URL === undefined && publicBaseUrl) {
+    config.vars.BASE_URL = gatekeeperBaseUrl(publicBaseUrl, gatekeeperShortName(gk.name));
   }
 
   const outPath = join(gk.dir, "wrangler.dev.jsonc");
@@ -230,9 +273,14 @@ for (const gk of gatekeepers) {
 
   config.services = config.services || [];
 
-  // For local testing, create an account named "admin" to test admin features.
+  // Admin usernames for /admin. Overridable via ADMINS env (comma-separated or JSON array).
   config.vars = config.vars || {};
-  config.vars.ADMINS = ["admin"];
+  try {
+    config.vars.ADMINS = parseAdmins(process.env.ADMINS);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
 
   // Pass through the optional OAuth sign-in / AI Gateway billing env vars from the shell
   // environment, so you can run e.g.
@@ -260,9 +308,10 @@ for (const gk of gatekeepers) {
       entrypoint: "GatekeeperVendor",
     };
     // The Context gatekeeper namespaces each workshop's data by a "sharingDomain" carried in its
-    // binding props (see packages/gatekeeper-context/src/domain.ts). Dev uses a single domain.
+    // binding props (see packages/gatekeeper-context/src/domain.ts). Self-hosting uses the public
+    // origin (same as the production manifest); plain local dev keeps the "dev" sentinel.
     if (gk.name === CONTEXT_GATEKEEPER_NAME) {
-      binding.props = { sharingDomain: "dev" };
+      binding.props = { sharingDomain: contextSharingDomain };
     }
     config.services.push(binding);
   }
@@ -300,10 +349,9 @@ const configs = [
   ...gatekeepers.map(gk => join(gk.dir, "wrangler.dev.jsonc")),
 ];
 
-const args = configs.flatMap(c => ["-c", c]);
+let wranglerPort = null;
 const backendHost = process.env.VITE_BACKEND_HOST;
 if (backendHost) {
-  let wranglerPort;
   try {
     wranglerPort = getWranglerPortFromBackendHost(backendHost);
   } catch (err) {
@@ -311,14 +359,24 @@ if (backendHost) {
     process.exit(1);
   }
 
-  if (wranglerPort) {
-    args.push("--port", wranglerPort);
-  } else {
+  if (!wranglerPort) {
     console.warn(
         "VITE_BACKEND_HOST did not include a port, so run-dev-server.js could not derive " +
         "a Wrangler --port override.");
   }
 }
+
+// Containers / Coolify have no TTY; disable wrangler's interactive hotkey session so it does not
+// try to redraw a prompt that nobody will see. Local interactive terminals keep the default.
+const showInteractive = process.stdout.isTTY === true;
+
+const args = buildWranglerDevArgs({
+  configs,
+  port: wranglerPort,
+  ip,
+  persistTo,
+  showInteractive,
+});
 console.log(`\nStarting: wrangler dev ${args.join(" ")}\n`);
 
 try {

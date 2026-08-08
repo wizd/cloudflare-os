@@ -193,11 +193,27 @@ This runs Cloudflare OS using `wrangler`, the Workers developer tooling CLI. Thi
 
 Your data will be stored in a subdirectory named `.wrangler`.
 
-### Deploy to your own server using `workerd`
+### Deploy to your own server (Docker / Coolify)
 
-**COMING SOON**
+You can self-host Cloudflare OS with Docker (including on [Coolify](https://coolify.io)):
 
-Cloudflare OS can run entirely on `workerd`, Cloudflare's open source runtime for Workers. In fact, the "run locally" instructions above use `workerd` under the hood. We are still working on documentation and tooling to help you smoothly deploy the OS on top of `workerd` on your own servers. If you are feeling adventurous, [read the low-level documentation for workerd config](https://github.com/cloudflare/workerd/blob/main/src/workerd/server/workerd.capnp) (or point your agent at it) and have a go.
+```bash
+cp .env.example .env
+docker compose up -d --build
+```
+
+Then open http://localhost:8787 (or the domain Coolify assigns).
+
+This packages the same local `wrangler dev` / Miniflare stack used by `pnpm run-local`, with
+persistent state under a Docker volume and Chromium included for Gadget PDF export. It is aimed at
+personal and small-team deployments; for production multi-tenant hosting prefer
+[deploying to Cloudflare](https://os.cloudflare.app/deploy).
+
+Full guide: [docs/self-hosting.md](docs/self-hosting.md) (Compose vs Dockerfile on Coolify, env vars,
+OAuth redirect URIs, backups, and security caveats).
+
+A leaner standalone-`workerd` deploy path (without Miniflare) is still on the roadmap. If you are
+feeling adventurous, [read the low-level workerd config docs](https://github.com/cloudflare/workerd/blob/main/src/workerd/server/workerd.capnp).
 
 #### Configuring external services
 

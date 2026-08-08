@@ -1,0 +1,38 @@
+# Dependencies & build outputs (rebuilt in the image)
+node_modules
+**/node_modules
+**/dist
+.run-local-stamp
+
+# Local / generated wrangler state (must not bake host data into the image)
+.wrangler
+**/.wrangler
+wrangler.dev.jsonc
+**/wrangler.dev.jsonc
+wrangler.prod.jsonc
+wrangler.staging.jsonc
+
+# Local secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+**/.dev.vars
+**/.dev.vars.*
+
+# VCS / IDE / CI noise
+.git
+.github
+.gitlab-ci.yml
+.cursor
+.agents
+.DS_Store
+*.tsbuildinfo
+
+# Docs / plans / test fixtures not needed at runtime
+**/*.md
+plans
+packages/integration-tests
+scripts/testdata
+scripts/release
