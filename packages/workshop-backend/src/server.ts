@@ -11,6 +11,7 @@ import {
   getSignupEmailDomains,
 } from "./auth/config.js";
 import { getSmtpConfig, isEmailSignupConfigured } from "./auth/smtp-config.js";
+import { isDeploymentAdmin } from "./auth/admins.js";
 import { getAuthVendorBinding } from "./auth/auth-vendors.js";
 import { sendMail } from "@gadgets/backend-utils/smtp";
 import { getUsageInfo } from "./ai-gateway-billing/limits/usage-checker.js";
@@ -96,21 +97,8 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
 
   #isAdmin(): boolean {
     let name = this.user.id.name;
-    let admins = this.env.ADMINS;
-
-    if (!name || !admins) return false;
-
-    if (typeof admins === "string") {
-      // Admins should be a JSON binding of array type, but `.env` doesn't actually let you
-      // specify JSON bindings, so we also support a string that parses as JSON array.
-      admins = JSON.parse(admins);
-    }
-
-    if (!Array.isArray(admins)) {
-      throw new TypeError("ADMINS must be configured as an array of usernames.");
-    }
-
-    return admins.includes(name);
+    if (!name) return false;
+    return isDeploymentAdmin(this.env, name);
   }
 
   whoami(): Promise<AiChatAuthorInfo> {

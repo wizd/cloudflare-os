@@ -840,7 +840,56 @@ export interface AdminApi {
 
   // Reorder the menu. `blueprintIds` must be a permutation of the currently promoted ids.
   setFormatOrder(blueprintIds: string[]): Promise<void>;
+
+  // --- Deployment user directory ---
+  //
+  // Durable Object namespaces are not enumerable, so the only way to list accounts is a registry
+  // maintained in AdminSettings. Entries appear on account creation and are backfilled the next
+  // time an existing account signs in.
+
+  /**
+   * List registered accounts in accountId order. Pass `startAfter` from a previous page's
+   * `nextCursor` to continue. Does not return a total count (the storage layer has no size API).
+   */
+  listUsers(options?: { startAfter?: string; limit?: number }): Promise<AdminUserPage>;
+
+  /**
+   * Disable or re-enable an account. Disabled accounts cannot mint sessions or re-authenticate.
+   * Refuses to disable the calling admin or any account listed in the ADMINS env var.
+   * Disabling also revokes all stored session tokens for that account.
+   */
+  setUserDisabled(accountId: string, disabled: boolean): Promise<void>;
+
+  /**
+   * Revoke every stored session token for an account without changing its disabled state.
+   * Already-open WebSocket connections keep working until they reconnect.
+   */
+  revokeUserSessions(accountId: string): Promise<void>;
 }
+
+/** How an account was first created (mirrored into the deployment user registry). */
+export type AdminUserAuthSource = "password" | "email" | "gatekeeper" | "cf_access";
+
+/** One row of the admin Users panel. */
+export type AdminUser = {
+  /** User Durable Object name: verified email, or a legacy username. */
+  accountId: string;
+  displayName: string;
+  createdAt: Date;
+  lastSeenAt: Date;
+  authSource: AdminUserAuthSource;
+  /** Mirror of the User DO's authoritative disabled flag. */
+  disabled: boolean;
+  /** True when accountId is listed in the ADMINS env var. */
+  isAdmin: boolean;
+};
+
+/** A page of `AdminApi.listUsers()`. */
+export type AdminUserPage = {
+  users: AdminUser[];
+  /** Pass as `startAfter` on the next call, or undefined when there are no more rows. */
+  nextCursor?: string;
+};
 
 // A partial edit to one promoted format. Absent fields are left alone.
 export type AdminFormatPatch = {

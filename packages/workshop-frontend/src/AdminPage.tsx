@@ -9,6 +9,7 @@ import { cacheBustSiteLogoUrl, prepareSiteLogo } from './siteLogoUtils'
 import SiteLogo from './components/SiteLogo'
 import { useDocumentTitle } from './useDocumentTitle'
 import AdminFormatsPanel from './components/format/AdminFormatsPanel'
+import AdminUsersPanel from './components/admin/AdminUsersPanel'
 
 // Preset accent colors offered in the Theme section ('' = default brand).
 const ACCENT_PRESETS: { label: string; value: string }[] = [
@@ -403,6 +404,7 @@ export default function AdminPage() {
           { value: 'general', label: 'General' },
           { value: 'gatekeepers', label: 'Gatekeepers' },
           { value: 'formats', label: 'Formats' },
+          { value: 'users', label: 'Users' },
           { value: 'access', label: 'Access' },
         ]}
       />
@@ -414,6 +416,10 @@ export default function AdminPage() {
           formats={formats}
           onChanged={async () => { setFormats((await admin.api.getSettings()).formats) }}
         />
+      )}
+
+      {activeTab === 'users' && admin && (
+        <AdminUsersPanel admin={admin.api} />
       )}
 
       {/* Sign-ups */}

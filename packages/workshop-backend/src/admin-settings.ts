@@ -1,4 +1,4 @@
-import { AdminApi, AdminFormat, AdminFormatPatch, AdminResourceVendor, AdminSettingsView, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
+import { AdminApi, AdminFormat, AdminFormatPatch, AdminResourceVendor, AdminSettingsView, AdminUser, AdminUserPage, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
 import { GatekeeperVendor } from '@gadgets/workshop-shared/gatekeeper';
 import { DurableObject } from 'cloudflare:workers';
 import { RpcTarget } from 'capnweb';
@@ -10,9 +10,17 @@ import { AdminConfig, DEFAULT_ADMIN_CONFIG, FormatCuration, MAX_AGENT_HINT, defa
 import { SITE_LOGO_R2_KEY, siteLogoImage, validateSiteLogo } from './site-logo.js';
 import { ambientGatekeeperMode, DEFAULT_AMBIENT_GATEKEEPER_MODE } from './provisioning-policy.js';
 import { buildGatekeeperVendorMap } from './auth/auth-vendors.js';
+import { isDeploymentAdmin } from './auth/admins.js';
+import { mergeUserRegistryRecord, type UserRegistryRecord } from './auth/user-registry.js';
 import { UserDurableObject } from './user.js';
 import { formatBlueprintsManifestVersion, installFormatBlueprints } from './format-blueprints.js';
 import { FORMAT_BLUEPRINTS } from './generated/format-blueprints.js';
+
+export type { UserRegistryRecord } from './auth/user-registry.js';
+export { mergeUserRegistryRecord } from './auth/user-registry.js';
+
+const DEFAULT_USER_LIST_LIMIT = 50;
+const MAX_USER_LIST_LIMIT = 200;
 
 const logger = createWorkshopLogger("workshop.admin.settings");
 
@@ -23,6 +31,11 @@ function makeAdminSettingsStorage(storage: DurableObjectStorage) {
       // authoritative featured bit; this DO keeps the publishable deployment-wide copy.
       featuredBlueprints: collection<BlueprintPublicInfo>()({
         primaryKey: 'id',
+      }),
+      // Deployment-wide user registry. Durable Object namespaces are not enumerable, so this is
+      // the only way to list accounts. `disabled` is a mirror of the User DO authoritative bit.
+      users: collection<UserRegistryRecord>()({
+        primaryKey: 'accountId',
       }),
     },
     singletons: {
@@ -541,6 +554,96 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
     vendors.sort((a, b) => Number(b.autoProvisions) - Number(a.autoProvisions));
     return vendors;
   }
+
+  // --- Deployment user registry ---
+
+  /**
+   * Upsert an account into the enumerable registry. Preserves original `createdAt` and
+   * `authSource` when the row already exists; always refreshes displayName / lastSeenAt / disabled.
+   */
+  upsertUserRegistration(record: UserRegistryRecord): void {
+    const existing = this.storage.users.get(record.accountId);
+    this.storage.users.put(mergeUserRegistryRecord(existing, record));
+  }
+
+  listUsers(options?: { startAfter?: string; limit?: number }): AdminUserPage {
+    const limit = Math.min(
+      Math.max(1, options?.limit ?? DEFAULT_USER_LIST_LIMIT),
+      MAX_USER_LIST_LIMIT,
+    );
+    const rows = [...this.storage.users.list({
+      startAfter: options?.startAfter,
+      limit: limit + 1,
+    })];
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    return {
+      users: page.map(r => this.#toAdminUser(r)),
+      nextCursor: hasMore ? page[page.length - 1]?.accountId : undefined,
+    };
+  }
+
+  #toAdminUser(record: UserRegistryRecord): AdminUser {
+    return {
+      accountId: record.accountId,
+      displayName: record.displayName,
+      createdAt: record.createdAt,
+      lastSeenAt: record.lastSeenAt,
+      authSource: record.authSource,
+      disabled: record.disabled,
+      isAdmin: isDeploymentAdmin(this.env, record.accountId),
+    };
+  }
+
+  #userStub(accountId: string) {
+    return this.users.get(this.users.idFromName(accountId));
+  }
+
+  async setUserDisabled(
+      accountId: string, disabled: boolean, adminUserId: string,
+  ): Promise<void> {
+    if (!accountId) throw new Error("Account id is required.");
+    if (disabled) {
+      if (accountId === adminUserId) {
+        throw new Error("You cannot disable your own account.");
+      }
+      if (isDeploymentAdmin(this.env, accountId)) {
+        throw new Error("Deployment admins cannot be disabled. Remove them from ADMINS first.");
+      }
+    }
+
+    const stub = this.#userStub(accountId);
+    const view = await stub.getAdminView();
+    if (!view.created) {
+      throw new Error("Account not found.");
+    }
+
+    await stub.setDisabled(disabled);
+    if (disabled) {
+      await stub.revokeAllSessions();
+    }
+
+    const existing = this.storage.users.get(accountId);
+    const now = new Date();
+    this.storage.users.put({
+      accountId,
+      displayName: view.displayName,
+      createdAt: existing?.createdAt ?? now,
+      lastSeenAt: existing?.lastSeenAt ?? now,
+      authSource: existing?.authSource ?? "password",
+      disabled,
+    });
+  }
+
+  async revokeUserSessions(accountId: string): Promise<void> {
+    if (!accountId) throw new Error("Account id is required.");
+    const stub = this.#userStub(accountId);
+    const view = await stub.getAdminView();
+    if (!view.created) {
+      throw new Error("Account not found.");
+    }
+    await stub.revokeAllSessions();
+  }
 }
 
 // Capability for managing deployment-wide admin settings, obtained via
@@ -642,5 +745,17 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
 
   setFormatOrder(blueprintIds: string[]): Promise<void> {
     return this.admin.setFormatOrder(blueprintIds);
+  }
+
+  listUsers(options?: { startAfter?: string; limit?: number }): Promise<AdminUserPage> {
+    return this.admin.listUsers(options);
+  }
+
+  setUserDisabled(accountId: string, disabled: boolean): Promise<void> {
+    return this.admin.setUserDisabled(accountId, disabled, this.adminUserId);
+  }
+
+  revokeUserSessions(accountId: string): Promise<void> {
+    return this.admin.revokeUserSessions(accountId);
   }
 }

@@ -2,6 +2,7 @@ import { RpcStub } from "capnweb";
 import { GadgetMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, SUGGESTED_MODELS, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, GadgetMetadata, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, BlueprintOutput, OutputSummary, WorkpieceId, ListOutputsResult } from '@gadgets/workshop-shared/api';
 import { Gatekeeper, GatekeeperUser, GatekeeperUserVerifier, GatekeeperVendor, AccountDescription, VendorDescription, GatekeeperConnectCallback, SupportedResource, ResourceConfiguratorFrame, AppUiContext, GatekeeperUiFrame } from "@gadgets/workshop-shared/gatekeeper";
 import { normalizeAccountId, isEmailAccountId } from "@gadgets/workshop-shared/account-id";
+import type { AdminUserAuthSource } from "@gadgets/workshop-shared/api";
 import { shouldAutoProvisionAccount, ambientGatekeeperMode } from "./provisioning-policy.js";
 import { CloudflareGatekeeperUser } from "@gadgets/workshop-shared/cloudflare-gatekeeper";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
@@ -221,6 +222,13 @@ function makeUserStorage(storage: DurableObjectStorage) {
       // create. Abandoned pending records are left in place (tens of bytes) and overwritten on the
       // next attempt for the same email — no alarm cleanup.
       pendingSignup: <PendingSignupRecord | null>null,
+
+      // Authoritative account lock. Login / session mint paths refuse when true. The deployment
+      // user registry in AdminSettings mirrors this for the admin Users panel only.
+      disabled: false,
+
+      // UTC day key of the last registry upsert (see #touchRegistry). Empty until the first sync.
+      registrySyncDay: "",
     }
   });
 }
@@ -318,6 +326,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async authenticate(token: string): Promise<void> {
+    this.#assertNotDisabled();
     let tokenBytes = Uint8Array.fromBase64(token);
     let hash = await crypto.subtle.digest('SHA-256', tokenBytes);
     let tokenId = new Uint8Array(hash).toHex();
@@ -325,6 +334,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (!session) {
       throw new Error("invalid session token");
     }
+    this.#touchRegistry(this.#inferAuthSource());
   }
 
   // Returns true when this login created the account on first use. When the account doesn't yet
@@ -335,16 +345,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       if (!allowCreate) {
         throw new Error("New sign-ups are currently disabled on this deployment.");
       }
-      // Create on first use.
-      this.storage.created.put(true);
-      this.storage.profile.put({
+      this.#markCreated({
         type: "user",
         name: email.split("@")[0],
         id: email,
-      });
+      }, "cf_access");
       return true;
     }
 
+    this.#assertNotDisabled();
+    this.#touchRegistry("cf_access");
     return false;
   }
 
@@ -358,7 +368,62 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return sessionToken.toBase64();
   }
 
+  #assertNotDisabled(): void {
+    if (this.storage.disabled.get()) {
+      throw new Error("This account has been disabled. Contact your administrator.");
+    }
+  }
+
+  // Guess how this account was created when the caller only has a session token. Prefer password
+  // when a hash is stored; otherwise treat as gatekeeper (OAuth / Access accounts have no password).
+  #inferAuthSource(): AdminUserAuthSource {
+    return this.storage.passwordHashHash.get() ? "password" : "gatekeeper";
+  }
+
+  /**
+   * Mark the account created and enqueue a registry upsert. Callers that also set a password
+   * (createAccount) do so separately.
+   */
+  #markCreated(profile: AiChatAuthorInfo, authSource: AdminUserAuthSource): void {
+    this.storage.created.put(true);
+    this.storage.profile.put(profile);
+    this.#touchRegistry(authSource, /* force */ true);
+  }
+
+  /**
+   * Upsert this account into the deployment user registry at most once per UTC day (or always when
+   * `force` is true, e.g. right after create). Fire-and-forget via waitUntil so auth is never
+   * blocked by a registry write failure.
+   */
+  #touchRegistry(authSource: AdminUserAuthSource, force = false): void {
+    if (!this.storage.created.get()) return;
+    const day = utcDayKey();
+    if (!force && this.storage.registrySyncDay.get() === day) return;
+    this.storage.registrySyncDay.put(day);
+
+    const accountId = this.ctx.id.name;
+    if (!accountId) return;
+    const profile = this.storage.profile.get();
+    const disabled = this.storage.disabled.get();
+    const now = new Date();
+    this.ctx.waitUntil(
+      this.adminSettings.getByName("").upsertUserRegistration({
+        accountId,
+        displayName: profile.name,
+        createdAt: now,
+        lastSeenAt: now,
+        authSource,
+        disabled,
+      }).catch((error: unknown) => {
+        logger.warn("failed to sync user registry", {
+          event: "user.registry.sync.failed", error,
+        });
+      }),
+    );
+  }
+
   async login(passwordHash: Uint8Array): Promise<string | null> {
+    this.#assertNotDisabled();
     let passwordHashHash = new Uint8Array(await crypto.subtle.digest('SHA-256', passwordHash));
 
     let actualHashHash = this.storage.passwordHashHash.get();
@@ -370,11 +435,17 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       return null;
     }
 
-    return this.#newSessionToken();
+    const token = await this.#newSessionToken();
+    // Upsert preserves an existing authSource ("email" vs "password"); the provisional value only
+    // matters for accounts not yet in the registry.
+    this.#touchRegistry("password");
+    return token;
   }
 
-  async createAccount(username: string, displayName: string, passwordHash: Uint8Array)
-      : Promise<string | null> {
+  async createAccount(
+      username: string, displayName: string, passwordHash: Uint8Array,
+      authSource: AdminUserAuthSource = "password",
+  ): Promise<string | null> {
     if (this.storage.created.get()) {
       return null;
     }
@@ -393,12 +464,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       }
     }
 
-    this.storage.created.put(true);
-    this.storage.profile.put({
+    this.#markCreated({
       type: "user",
       name: displayName,
       id: username,
-    });
+    }, authSource);
 
     let passwordHashHash = new Uint8Array(await crypto.subtle.digest('SHA-256', passwordHash));
     this.storage.passwordHashHash.put(passwordHashHash);
@@ -488,7 +558,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
 
     this.storage.pendingSignup.put(null);
-    return this.createAccount(email, displayName, passwordHash);
+    return this.createAccount(email, displayName, passwordHash, "email");
   }
 
   // Log in via an authentication gatekeeper, creating the account on first use. The user DO is keyed
@@ -506,14 +576,49 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   async loginOrCreateViaGatekeeper(email: string, allowCreate: boolean): Promise<string | null> {
     if (!this.storage.created.get()) {
       if (!allowCreate) return null;
-      this.storage.created.put(true);
-      this.storage.profile.put({
+      this.#markCreated({
         type: "user",
         name: email.split("@")[0],
         id: email,
-      });
+      }, "gatekeeper");
+    } else {
+      this.#assertNotDisabled();
+      this.#touchRegistry("gatekeeper");
     }
     return this.#newSessionToken();
+  }
+
+  /** Admin: set the authoritative disabled flag (mirrored into the deployment user registry). */
+  async setDisabled(disabled: boolean): Promise<void> {
+    this.storage.disabled.put(disabled);
+  }
+
+  /** Admin: drop every stored session token so reconnects must re-authenticate. */
+  async revokeAllSessions(): Promise<void> {
+    // Collect keys first — mutating the collection while iterating its list is undefined.
+    const tokenIds: string[] = [];
+    for (const session of this.storage.sessions.list()) {
+      tokenIds.push(session.tokenId);
+    }
+    for (const tokenId of tokenIds) {
+      this.storage.sessions.delete(tokenId);
+    }
+  }
+
+  /** Admin: snapshot used when mirroring disabled/displayName into the user registry. */
+  async getAdminView(): Promise<{
+    accountId: string;
+    displayName: string;
+    created: boolean;
+    disabled: boolean;
+  }> {
+    const accountId = this.ctx.id.name ?? "";
+    return {
+      accountId,
+      displayName: this.storage.profile.get().name,
+      created: this.storage.created.get(),
+      disabled: this.storage.disabled.get(),
+    };
   }
 
   // Whether this account has a password set (false for gatekeeper sign-in accounts).
