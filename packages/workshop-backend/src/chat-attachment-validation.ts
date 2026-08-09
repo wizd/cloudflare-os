@@ -38,6 +38,9 @@ const ATTACHMENT_SUPPORT_BY_PROVIDER = {
   google: isTextImageOrPdfMime,
   cloudflare: isTextOrImageMime,
   ollama: isTextOrImageMime,
+  // Private OpenAI-compatible endpoints speak Chat Completions; PDF document bridging is not
+  // guaranteed, so stick to text + images (same as Ollama / Workers AI).
+  "openai-compatible": isTextOrImageMime,
 } satisfies Record<AiModelProvider, (mimeType: string) => boolean>;
 
 function sanitizeChatAttachmentMimeType(mimeType: string | undefined): string {

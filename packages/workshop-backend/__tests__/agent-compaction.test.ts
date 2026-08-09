@@ -118,6 +118,18 @@ describe("compaction trigger", () => {
         .toEqual({inputBudget: 128_000, maxOutputTokens: undefined});
   });
 
+  it("honors per-config contextWindow / outputLimit overrides", () => {
+    // Private openai-compatible models declare their own window on the config itself.
+    expect(getModelTokenLimits({
+      provider: "openai-compatible",
+      model: "qwen3-coder",
+      apiToken: "",
+      apiUrl: "https://llm.example.com/v1",
+      contextWindow: 262_144,
+      outputLimit: 8_192,
+    })).toEqual({inputBudget: 253_952, maxOutputTokens: 8_192});
+  });
+
   it("recognizes /compact as the newest message, and only there", () => {
     let compact = record(1, user, {
       type: "slashCommand", request: {id: {builtin: true, commandId: "compact"}, args: ""},

@@ -9,6 +9,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { createTypedStorage, collection } from "@gadgets/typed-storage";
 import { createWorkshopLogger } from "./observability";
 import { getAiGatewayConfig } from "./ai-gateway.js";
+import { getDefaultLlmModel } from "./default-llm.js";
 import { utcDayKey, nextUtcMidnightIso, DailyQuotaResult } from "./ai-gateway-billing/limits/config.js";
 import type { AdminSettings } from "./admin-settings.js";
 import { isReservedBlueprintKey, readBlueprintKvRecord } from "./blueprint-archive.js";
@@ -719,17 +720,24 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
     // When AI Gateway mode is active, include all suggested models for enabled providers.
     let gwConfig = getAiGatewayConfig(this.env);
-    let gwModelIds = new Set<string>();
+    let builtinIds = new Set<string>();
     if (gwConfig) {
       for (let entry of gwConfig.getModelList()) {
         result.push(entry);
-        gwModelIds.add(entry.id);
+        builtinIds.add(entry.id);
       }
     }
 
-    // Also include user-configured models, skipping any that duplicate a gateway model.
+    // Deployment-wide DEFAULT_LLM_* built-in (OpenAI-compatible private endpoint).
+    let defaultModel = getDefaultLlmModel(this.env);
+    if (defaultModel && !builtinIds.has(defaultModel.profile.id)) {
+      result.push(defaultModel.profile);
+      builtinIds.add(defaultModel.profile.id);
+    }
+
+    // Also include user-configured models, skipping any that duplicate a built-in.
     for (let model of this.storage.aiModels.list()) {
-      if (!gwModelIds.has(model.profile.id)) {
+      if (!builtinIds.has(model.profile.id)) {
         result.push(model.profile);
       }
     }
@@ -738,7 +746,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   async addModel(profile: AiChatAuthorInfo, config: AiModelConfig): Promise<void> {
     let gwConfig = getAiGatewayConfig(this.env);
-    if (gwConfig && !gwConfig.providers.has(config.provider)) {
+    // openai-compatible never routes through AI Gateway, so it stays available even when the
+    // gateway provider allowlist is set.
+    if (gwConfig && config.provider !== "openai-compatible"
+        && !gwConfig.providers.has(config.provider)) {
       throw new Error(`Provider "${config.provider}" is not available in AI Gateway mode.`);
     }
 
@@ -747,7 +758,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async deleteModel(id: string): Promise<void> {
-    // In AI Gateway mode, don't allow deleting built-in suggested models.
+    // Don't allow deleting deployment-provided built-ins (gateway catalog or DEFAULT_LLM_*).
     let gwConfig = getAiGatewayConfig(this.env);
     if (gwConfig) {
       for (let [provider, models] of Object.entries(SUGGESTED_MODELS)) {
@@ -755,6 +766,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
           throw new Error(`Cannot delete built-in model "${models[id].name}".`);
         }
       }
+    }
+    let defaultModel = getDefaultLlmModel(this.env);
+    if (defaultModel && defaultModel.profile.id === id) {
+      throw new Error(`Cannot delete built-in model "${defaultModel.profile.name}".`);
     }
 
     this.storage.aiModels.delete(id);
@@ -766,11 +781,12 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   async getQuickModel(): Promise<null | string> {
     let result = this.storage.quickModel.get();
-    if (result && this.storage.aiModels.get(result)) {
-      return result;
-    } else {
-      return null;
-    }
+    if (!result) return null;
+    if (this.storage.aiModels.get(result)) return result;
+    // Built-in DEFAULT_LLM_* counts as a valid quick model even though it isn't in aiModels.
+    let defaultModel = getDefaultLlmModel(this.env);
+    if (defaultModel && defaultModel.profile.id === result) return result;
+    return null;
   }
 
   async getPreferredModel(): Promise<string | null> {
@@ -779,9 +795,13 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   async setPreferredModel(id: string | null): Promise<void> {
     if (id !== null) {
-      // Validate that the model exists in the user's configured models or as a gateway model.
+      // Validate that the model exists in the user's configured models, as a gateway model, or as
+      // the deployment DEFAULT_LLM_* built-in.
       let gwConfig = getAiGatewayConfig(this.env);
-      let exists = !!this.storage.aiModels.get(id) || !!gwConfig?.resolveModel(id);
+      let defaultModel = getDefaultLlmModel(this.env);
+      let exists = !!this.storage.aiModels.get(id)
+          || !!gwConfig?.resolveModel(id)
+          || defaultModel?.profile.id === id;
       if (!exists) {
         throw new Error(`No such model: ${id}`);
       }
@@ -877,14 +897,18 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   // DO NOT MAKE PUBLIC -- returns API keys.
   async getChatContext(modelId: string | null): Promise<UserChatContext> {
     let gwConfig = getAiGatewayConfig(this.env);
+    let defaultModel = getDefaultLlmModel(this.env);
 
     let result: UserChatContext = {
       profile: this.storage.profile.get()
     };
     if (modelId) {
-      // In AI Gateway mode, resolve gateway models first.
+      // Resolve order: AI Gateway catalog → deployment DEFAULT_LLM_* → user BYOK.
       if (gwConfig) {
         result.aiModel = gwConfig.resolveModel(modelId);
+      }
+      if (!result.aiModel && defaultModel && defaultModel.profile.id === modelId) {
+        result.aiModel = defaultModel;
       }
       if (!result.aiModel) {
         result.aiModel = this.storage.aiModels.get(modelId);
@@ -902,7 +926,13 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         let quickModel = this.storage.aiModels.get(quickModelId);
         if (quickModel) {
           result.quickModel = quickModel.config;
+        } else if (defaultModel && defaultModel.profile.id === quickModelId) {
+          result.quickModel = defaultModel.config;
         }
+      }
+      // Fall back to the deployment built-in when the user hasn't chosen a quick model.
+      if (!result.quickModel && defaultModel) {
+        result.quickModel = defaultModel.config;
       }
     }
     return result;

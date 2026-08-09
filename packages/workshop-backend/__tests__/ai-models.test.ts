@@ -364,6 +364,80 @@ describe("getModel direct routing (no gateway)", () => {
       expect(handle.model.baseUrl).toBe("http://my-ollama:11434/v1");
     }
   });
+
+  it("routes openai-compatible through Chat Completions with a stripped base URL", () => {
+    const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
+      provider: "openai-compatible",
+      model: "qwen3-coder",
+      apiToken: "sk-test",
+      apiUrl: "https://llm.example.com/v1/",
+      contextWindow: 262144,
+      outputLimit: 8192,
+    }, INITIATOR);
+
+    expect(handle.model.api).toBe("openai-completions");
+    expect(handle.model.provider).toBe("openai-compatible");
+    expect(handle.model.baseUrl).toBe("https://llm.example.com/v1");
+    expect(handle.model.contextWindow).toBe(262144);
+    expect(handle.model.maxTokens).toBe(8192);
+    expect(handle.aiGatewayLogRoute).toBeUndefined();
+    expect(handle.model.compat).toMatchObject({
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      supportsReasoningEffort: false,
+      supportsLongCacheRetention: false,
+    });
+  });
+
+  it("sends no Authorization header for an openai-compatible config without an API key", async () => {
+    const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
+      provider: "openai-compatible",
+      model: "qwen3-coder",
+      apiToken: "",
+      apiUrl: "https://llm.example.com/v1",
+    }, INITIATOR);
+
+    const request = await captureRequest(handle);
+    expect(request.url).toBe("https://llm.example.com/v1/chat/completions");
+    expect(request.headers.get("authorization")).toBeNull();
+  }, 15000);
+
+  it("sends the configured openai-compatible API key as a bearer token", async () => {
+    const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
+      provider: "openai-compatible",
+      model: "qwen3-coder",
+      apiToken: "sk-test",
+      apiUrl: "https://llm.example.com/v1",
+    }, INITIATOR);
+
+    const request = await captureRequest(handle);
+    expect(request.headers.get("authorization")).toBe("Bearer sk-test");
+  }, 15000);
+
+  it("keeps openai-compatible direct even when a platform AI Gateway is configured", async () => {
+    // Private endpoints must never be rewritten onto gateway.ai.cloudflare.com.
+    const handle = getModel(env(), {
+      provider: "openai-compatible",
+      model: "qwen3-coder",
+      apiToken: "sk-test",
+      apiUrl: "https://llm.example.com/v1",
+    }, INITIATOR);
+
+    expect(handle.model.baseUrl).toBe("https://llm.example.com/v1");
+    expect(handle.aiGatewayLogRoute).toBeUndefined();
+
+    const request = await captureRequest(handle);
+    expect(request.url).toBe("https://llm.example.com/v1/chat/completions");
+    expect(request.headers.get("cf-aig-authorization")).toBeNull();
+  }, 15000);
+
+  it("requires apiUrl for openai-compatible models", () => {
+    expect(() => getModel(env({ CF_AI_GATEWAY: undefined }), {
+      provider: "openai-compatible",
+      model: "qwen3-coder",
+      apiToken: "",
+    }, INITIATOR)).toThrow(/apiUrl/);
+  });
 });
 
 describe("PDF attachment bridging", () => {

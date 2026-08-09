@@ -93,9 +93,26 @@ default; if you terminate TLS elsewhere, forward `Host` and the WebSocket upgrad
 | `CLOUDFLARE_OAUTH_CLIENT_ID` / `CLOUDFLARE_OAUTH_CLIENT_SECRET` | For Cloudflare | — | Injected into `gatekeeper-cloudflare`. |
 | Other `*_CLIENT_ID` / `*_CLIENT_SECRET` | Per connector | — | See each `packages/gatekeeper-*/README.md`. |
 | `CF_AI_GATEWAY*` | No | — | Optional platform AI Gateway mode; see [public-server.md](public-server.md). |
+| `DEFAULT_LLM_BASE_URL` | With `DEFAULT_LLM_MODEL` | — | OpenAI-compatible API root (usually ends in `/v1`) for a deployment-wide built-in model. |
+| `DEFAULT_LLM_MODEL` | With `DEFAULT_LLM_BASE_URL` | — | Model id sent to the endpoint (also the built-in model id shown to users). |
+| `DEFAULT_LLM_MODEL_NAME` | No | `DEFAULT_LLM_MODEL` | Display name in the model picker. |
+| `DEFAULT_LLM_API_KEY` | No | _(empty)_ | Optional bearer token; leave empty to send no `Authorization` header. |
+| `DEFAULT_LLM_CONTEXT_WINDOW` | No | `128000` | Context window in tokens (used for agent compaction budgeting). |
+| `DEFAULT_LLM_MAX_TOKENS` | No | `4096` | Response token cap. |
 
-LLM API keys for Anthropic / OpenAI / Google / Ollama are **not** env vars in the default
-self-hosted mode. Each user pastes them in the UI; they are stored in that user's Durable Object.
+### Built-in default LLM
+
+Set `DEFAULT_LLM_BASE_URL` + `DEFAULT_LLM_MODEL` to offer every user a shared model against your
+private OpenAI-compatible endpoint (vLLM, SGLang, one-api, LiteLLM, Ollama's `/v1`, …) without
+pasting a key. It appears as a non-deletable **built-in** entry in AI Providers.
+
+This path is always routed **direct** to your base URL — it never goes through Cloudflare AI
+Gateway. Classic BYOK (users paste their own Anthropic / OpenAI / Google / Ollama /
+openai-compatible keys in the UI) still works alongside it; those keys remain stored in each
+user's Durable Object.
+
+Without `DEFAULT_LLM_*`, LLM API keys for Anthropic / OpenAI / Google / Ollama are **not** env
+vars — each user pastes them in the UI.
 
 ## OAuth redirect URIs
 
@@ -145,6 +162,7 @@ require a migration note from upstream — watch release notes.
 | --- | --- |
 | Username / password auth | Yes |
 | Agent chat with BYOK (paste provider key in UI) | Yes |
+| Built-in default LLM (`DEFAULT_LLM_*` OpenAI-compatible endpoint) | Yes |
 | Gadgets, blueprints, sharing (same instance) | Yes |
 | Gatekeepers (GitHub, Google, …) | Yes, after OAuth app setup |
 | Context Library + Scheduler (auto-provisioned) | Yes |

@@ -997,14 +997,29 @@ export type CloudflareAccountOption = {
 };
 
 // Supported AI providers.
-export type AiModelProvider = "openai" | "anthropic" | "google" | "cloudflare" | "ollama";
+//
+// "openai-compatible" speaks the OpenAI Chat Completions API (`/v1/chat/completions`) against an
+// arbitrary base URL — the path for private deployments (vLLM, SGLang, one-api, LiteLLM, …). It is
+// distinct from "openai", which speaks OpenAI's native Responses API.
+export type AiModelProvider =
+  | "openai" | "anthropic" | "google" | "cloudflare" | "ollama" | "openai-compatible";
 
 // Information about the AI gateway configuration. Returned by `AuthenticatedApi.getAiConfig()`.
-export type AiGatewayInfo = {
-  enabled: true;
-  enabledProviders: AiModelProvider[];
-} | {
-  enabled: false;
+//
+// `builtinModelIds` lists models the deployment itself provides (platform AI Gateway catalog and/or
+// the optional DEFAULT_LLM_* built-in). Users cannot delete these; the frontend uses the list to
+// mark them as built-in rather than deriving that from SUGGESTED_MODELS locally.
+export type AiGatewayInfo = (
+  | {
+      enabled: true;
+      enabledProviders: AiModelProvider[];
+    }
+  | {
+      enabled: false;
+    }
+) & {
+  /** IDs of models the deployment provides itself. Users cannot delete these. */
+  builtinModelIds: string[];
 };
 
 // Configuration specifying how to connect to an AI model provider.
@@ -1024,8 +1039,17 @@ export type AiModelConfig = {
 
   // URL of the API. If not specified, use the default for the provider. Overriding the URL is
   // useful in order to use AI proxy products like Cloudflare's AI gateway, or even to use an
-  // alternative provider that provides a compatible API.
+  // alternative provider that provides a compatible API. Required for "openai-compatible".
   apiUrl?: string;
+
+  // Total context window (prompt + response) in tokens. When set, overrides SUGGESTED_MODELS /
+  // pi catalog lookups used by compaction budgeting. Intended for private-endpoint models that
+  // are not listed in SUGGESTED_MODELS.
+  contextWindow?: number;
+
+  // Response token cap (and space reserved against the window for compaction). Same override
+  // semantics as `contextWindow`.
+  outputLimit?: number;
 };
 
 // Workers AI adds the response cap to the prompt and rejects a request whose total exceeds the
@@ -1064,6 +1088,11 @@ export const SUGGESTED_MODELS: Record<
     "gemini-3.6-flash": {name: "Gemini 3.6 Flash", contextWindow: 1048576},
   },
   "ollama": {
+  },
+  // Private OpenAI-compatible endpoints have no fixed catalog — models are declared per
+  // deployment (DEFAULT_LLM_*) or by the user via Add Provider. The empty entry keeps
+  // SUGGESTED_MODELS[provider] defined so callers like getModelTokenLimits() don't throw.
+  "openai-compatible": {
   },
 };
 

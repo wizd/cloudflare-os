@@ -22,6 +22,7 @@ const PROVIDER_LABELS: Record<AiModelProvider, string> = {
   google: 'Google',
   cloudflare: 'Cloudflare Workers AI',
   ollama: 'Ollama',
+  'openai-compatible': 'OpenAI Compatible',
 }
 
 // Placeholder hinting at the shape of each provider's API token.
@@ -31,14 +32,17 @@ const API_TOKEN_PLACEHOLDERS: Record<AiModelProvider, string> = {
   google: 'AIza...',
   cloudflare: 'Cloudflare API token',
   ollama: '(optional)',
+  'openai-compatible': 'sk-... (optional)',
 }
 
 // Example used in the custom-model placeholders for providers that have no suggested models
-// (currently Ollama, which serves whatever the user has pulled locally).
+// (Ollama / openai-compatible serve whatever the user has configured).
 const FALLBACK_EXAMPLE_MODEL = { modelId: 'gemma4:31b', name: 'Gemma 4 31B' }
+const OPENAI_COMPAT_EXAMPLE_MODEL = { modelId: 'qwen3-coder', name: 'Qwen3 Coder' }
 
 // Pick an example model to show in the custom-model placeholders for the given provider.
 function exampleModel(provider: AiModelProvider): { modelId: string, name: string } {
+  if (provider === 'openai-compatible') return OPENAI_COMPAT_EXAMPLE_MODEL
   const first = Object.entries(SUGGESTED_MODELS[provider])[0]
   return first ? { modelId: first[0], name: first[1].name } : FALLBACK_EXAMPLE_MODEL
 }
@@ -66,7 +70,12 @@ function buildOptions(gatewayMode: boolean, enabledProviders: Set<string> | null
   const providerOrder = Object.keys(SUGGESTED_MODELS) as AiModelProvider[]
 
   for (const provider of providerOrder) {
-    if (enabledProviders && !enabledProviders.has(provider)) continue
+    // openai-compatible never routes through AI Gateway, so it stays available even when the
+    // gateway provider allowlist is set.
+    if (enabledProviders && provider !== 'openai-compatible'
+        && !enabledProviders.has(provider)) {
+      continue
+    }
 
     // In gateway mode, suggested models are already built-in, so don't list them.
     if (!gatewayMode) {
@@ -144,7 +153,10 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
     }
     setApiToken('')
     setAccountId('')
-    setApiUrl(sel.provider === 'ollama' ? 'http://localhost:11434' : '')
+    setApiUrl(
+      sel.provider === 'ollama' ? 'http://localhost:11434'
+        : sel.provider === 'openai-compatible' ? 'https://' : '',
+    )
   }
 
   const validate = (): boolean => {
@@ -161,9 +173,12 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
 
     const isOllama = selection?.provider === 'ollama'
     const isCloudflare = selection?.provider === 'cloudflare'
-    const showCredentials = !gatewayMode
+    const isOpenAiCompatible = selection?.provider === 'openai-compatible'
+    // openai-compatible always needs credentials/URL even in gateway mode (it never routes
+    // through the platform gateway).
+    const showCredentials = !gatewayMode || isOpenAiCompatible
 
-    if (showCredentials && selection && !isOllama && !apiToken.trim()) {
+    if (showCredentials && selection && !isOllama && !isOpenAiCompatible && !apiToken.trim()) {
       newErrors.apiToken = 'Please enter your API token'
     }
 
@@ -173,6 +188,10 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
 
     if (showCredentials && isOllama && !apiUrl.trim()) {
       newErrors.apiUrl = 'Please enter the Ollama API URL'
+    }
+
+    if (showCredentials && isOpenAiCompatible && !apiUrl.trim()) {
+      newErrors.apiUrl = 'Please enter the OpenAI-compatible API URL'
     }
 
     setErrors(newErrors)
@@ -187,6 +206,9 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
       const isSuggested = selection!.type === 'suggested'
       const finalModelId = isSuggested ? selection!.modelId : modelId.trim()
       const finalDisplayName = isSuggested ? selection!.displayName : displayName.trim()
+      const isOpenAiCompatible = selection!.provider === 'openai-compatible'
+      // openai-compatible always carries its own credentials/URL (never gateway-managed).
+      const storeCredentials = !gatewayMode || isOpenAiCompatible
 
       const profile: AiChatAuthorInfo = {
         type: 'agent',
@@ -197,9 +219,9 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
       const config: AiModelConfig = {
         provider: selection!.provider,
         model: finalModelId,
-        apiToken: gatewayMode ? '' : apiToken.trim(),
-        ...(!gatewayMode && accountId.trim() && { accountId: accountId.trim() }),
-        ...(!gatewayMode && apiUrl.trim() && { apiUrl: apiUrl.trim() }),
+        apiToken: storeCredentials ? apiToken.trim() : '',
+        ...(storeCredentials && accountId.trim() && { accountId: accountId.trim() }),
+        ...(storeCredentials && apiUrl.trim() && { apiUrl: apiUrl.trim() }),
       }
 
       await authenticatedApi.addModel(profile, config)
@@ -218,7 +240,8 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
   const example = selection ? exampleModel(selection.provider) : null
   const isOllama = selection?.provider === 'ollama'
   const isCloudflare = selection?.provider === 'cloudflare'
-  const showCredentials = !gatewayMode
+  const isOpenAiCompatible = selection?.provider === 'openai-compatible'
+  const showCredentials = !gatewayMode || !!isOpenAiCompatible
 
   // Group options by provider for rendering with visual separators.
   const groupedOptions: { provider: string; items: typeof options }[] = []
@@ -313,8 +336,8 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
               label="API Token"
               placeholder={API_TOKEN_PLACEHOLDERS[selection.provider]}
               description={
-                isOllama
-                  ? 'Optional for local Ollama access'
+                isOllama || isOpenAiCompatible
+                  ? 'Optional — leave blank if the endpoint does not require auth'
                   : isCloudflare
                   ? 'An API token with Workers AI Read + Edit permissions (in the dashboard: Workers AI > Use REST API > Create a Workers AI API Token)'
                   : `Your ${PROVIDER_LABELS[selection.provider]} API token for billing`
@@ -326,12 +349,16 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
             />
           )}
 
-          {/* Ollama API URL (always visible for Ollama) */}
-          {showCredentials && isOllama && (
+          {/* Ollama / openai-compatible API URL (always visible; required) */}
+          {showCredentials && (isOllama || isOpenAiCompatible) && (
             <Input
               label="API URL"
-              placeholder="http://localhost:11434"
-              description="URL of your Ollama server"
+              placeholder={isOllama ? 'http://localhost:11434' : 'https://llm.example.com/v1'}
+              description={
+                isOllama
+                  ? 'URL of your Ollama server'
+                  : 'OpenAI-compatible API root (usually ends in /v1)'
+              }
               value={apiUrl}
               onChange={(e) => { setApiUrl(e.target.value); setErrors(prev => ({ ...prev, apiUrl: '' })) }}
               error={errors.apiUrl}
@@ -339,8 +366,8 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
             />
           )}
 
-          {/* Advanced Settings for non-Ollama, non-Cloudflare providers */}
-          {showCredentials && selection && !isOllama && !isCloudflare && (
+          {/* Advanced Settings for non-Ollama, non-Cloudflare, non-openai-compatible providers */}
+          {showCredentials && selection && !isOllama && !isCloudflare && !isOpenAiCompatible && (
             <Collapsible.Root
               open={advancedOpen}
               onOpenChange={setAdvancedOpen}

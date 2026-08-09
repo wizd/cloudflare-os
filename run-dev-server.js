@@ -297,6 +297,9 @@ for (const gk of gatekeepers) {
     // over HTTPS with tokens).
     "CF_AI_GATEWAY", "CF_AI_GATEWAY_PROVIDERS", "CF_AI_GATEWAY_ACCOUNT_ID",
     "CF_AI_GATEWAY_API_TOKEN", "CF_AI_GATEWAY_WAI", "CF_AI_GATEWAY_WAI_DIRECT",
+    // Built-in default OpenAI-compatible LLM (private deployment). See env.d.ts.
+    "DEFAULT_LLM_BASE_URL", "DEFAULT_LLM_MODEL", "DEFAULT_LLM_MODEL_NAME",
+    "DEFAULT_LLM_API_KEY", "DEFAULT_LLM_CONTEXT_WINDOW", "DEFAULT_LLM_MAX_TOKENS",
   ];
   // OAuth app credentials (GOOGLE_/GITHUB_/CLOUDFLARE_OAUTH_*) are NOT passed to the backend anymore;
   // they are injected into the gatekeeper Workers (see SHARED_GATEKEEPER_CREDS below).

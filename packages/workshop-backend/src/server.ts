@@ -24,6 +24,7 @@ export { PendingLogin, LoginConnectCallbackImpl };
 import { GatekeeperUiFrame } from "@gadgets/workshop-shared/gatekeeper";
 import { LanguageModelGatekeeper } from "./ai-models";
 import { getAiGatewayConfig } from "./ai-gateway.js";
+import { getDefaultLlmModel } from "./default-llm.js";
 import { AdminSettings, AdminApiImpl } from "./admin-settings.js";
 import { BlueprintKvRecord, buildBlueprintArchiveStream, sanitizeBlueprintOutput, listFeaturedBlueprintsFromKv, parseBlueprintArchive, randomBlueprintId, readBlueprintContent, readBlueprintKvRecord } from "./blueprint-archive.js";
 import { GatekeeperConnectCallbackImpl, normalizeUsername, UserDurableObject, CLOUDFLARE_VENDOR_ID } from "./user";
@@ -183,13 +184,24 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
 
   getAiConfig(): Promise<AiGatewayInfo> {
     let gwConfig = getAiGatewayConfig(this.env);
+    let defaultModel = getDefaultLlmModel(this.env);
+    let builtinModelIds: string[] = [];
+    if (gwConfig) {
+      for (let entry of gwConfig.getModelList()) {
+        builtinModelIds.push(entry.id);
+      }
+    }
+    if (defaultModel && !builtinModelIds.includes(defaultModel.profile.id)) {
+      builtinModelIds.push(defaultModel.profile.id);
+    }
     if (gwConfig) {
       return Promise.resolve({
         enabled: true,
         enabledProviders: [...gwConfig.providers] as AiModelProvider[],
+        builtinModelIds,
       });
     } else {
-      return Promise.resolve({ enabled: false });
+      return Promise.resolve({ enabled: false, builtinModelIds });
     }
   }
 

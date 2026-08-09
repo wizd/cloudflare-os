@@ -5,8 +5,6 @@ import { useAuthenticatedApi } from '../AuthContext'
 import {
   AiChatAuthorInfo,
   AiGatewayInfo,
-  AiModelProvider,
-  SUGGESTED_MODELS,
 } from '@gadgets/workshop-shared/api'
 import {
   Plus,
@@ -22,8 +20,6 @@ import { MENU_CONTENT, MENU_ITEM, MENU_ITEM_DANGER } from '../components/menuSty
 export const Route = createFileRoute('/providers')({ component: ProvidersPage })
 
 // ─── constants ────────────────────────────────────────────────────────────────
-
-const PROVIDER_ORDER = Object.keys(SUGGESTED_MODELS) as AiModelProvider[]
 
 const PRIMARY_BTN =
   'press inline-flex h-9 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-kumo-brand px-3.5 text-[13px] font-medium tracking-[-0.25px] text-white transition-colors hover:bg-kumo-brand-hover'
@@ -166,12 +162,10 @@ function ProvidersPage() {
   useEffect(() => { fetchAll() }, [authenticatedApi])
 
   const gatewayMode = aiConfig?.enabled === true
+  const builtinIds = new Set(aiConfig?.builtinModelIds ?? [])
+  const hasDeploymentBuiltin = !gatewayMode && builtinIds.size > 0
 
-  const isBuiltIn = (modelId: string): boolean => {
-    if (!aiConfig?.enabled) return false
-    const enabled = new Set((aiConfig as Extract<AiGatewayInfo, { enabled: true }>).enabledProviders)
-    return PROVIDER_ORDER.some((p) => enabled.has(p) && modelId in SUGGESTED_MODELS[p])
-  }
+  const isBuiltIn = (modelId: string): boolean => builtinIds.has(modelId)
 
   const handleDelete = async (model: AiChatAuthorInfo) => {
     if (!confirm(`Delete "${model.name}"? This cannot be undone.`)) return
@@ -238,7 +232,8 @@ function ProvidersPage() {
 
       <div className="chat-panel flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pt-1 pb-16">
         {/* Notices */}
-        {(gatewayMode || (!gatewayMode && models.length > 0)) && !loading && !loadError && (
+        {(gatewayMode || hasDeploymentBuiltin || (!gatewayMode && models.length > 0))
+          && !loading && !loadError && (
           <div className="flex flex-col gap-2.5 px-3 pb-2">
             {gatewayMode && (
               <Notice>
@@ -247,6 +242,17 @@ function ProvidersPage() {
                   <strong className="font-medium text-kumo-default">AI Gateway mode:</strong> built-in
                   models are managed by your deployment. You can still add custom models with your own
                   API tokens.
+                </span>
+              </Notice>
+            )}
+
+            {hasDeploymentBuiltin && (
+              <Notice>
+                <Lightning size={15} className="mt-px shrink-0 text-kumo-brand" />
+                <span>
+                  <strong className="font-medium text-kumo-default">Shared model:</strong> your
+                  deployment provides a built-in OpenAI-compatible model for everyone. You can still
+                  add your own API tokens below.
                 </span>
               </Notice>
             )}

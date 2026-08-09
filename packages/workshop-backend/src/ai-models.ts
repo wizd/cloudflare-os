@@ -135,8 +135,10 @@ function modelTokenWindow(config: AiModelConfig, catalog: Model<Api> | undefined
     : { contextWindow: number, maxTokens: number } {
   const suggested = SUGGESTED_MODELS[config.provider]?.[config.model];
   return {
-    contextWindow: suggested?.contextWindow ?? catalog?.contextWindow ?? 128_000,
-    maxTokens: suggested?.outputLimit ??
+    // Per-config overrides win (private openai-compatible endpoints declare their own window).
+    contextWindow: config.contextWindow ?? suggested?.contextWindow ?? catalog?.contextWindow
+        ?? 128_000,
+    maxTokens: config.outputLimit ?? suggested?.outputLimit ??
         (config.provider === "cloudflare" ? WORKERS_AI_OUTPUT_LIMIT : undefined) ??
         catalog?.maxTokens ?? 4096,
   };
@@ -342,6 +344,12 @@ function makeHandle(args: HandleArgs): ModelHandle {
 export function getModel(env: Cloudflare.Env, config: AiModelConfig,
                          initiator: AiChatAuthorInfo,
                          options: ModelRoutingOptions = {}): ModelHandle {
+  // Private OpenAI-compatible endpoints always go direct — Cloudflare AI Gateway cannot proxy a
+  // deployment's own origin (vLLM / SGLang / one-api / LiteLLM / …).
+  if (config.provider === "openai-compatible") {
+    return getModelDirect(config, options.sessionAffinity);
+  }
+
   // BYOK: a connected user's own Cloudflare account pays for everything (all providers, including
   // Workers AI), routed through the user's own AI Gateway with unified billing. Honored regardless
   // of whether a platform AI Gateway is configured, so connected users are always billed correctly.
@@ -587,6 +595,41 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
         apiKey: config.apiToken,
         sessionAffinity,
       });
+    case "openai-compatible": {
+      // Chat Completions against an arbitrary OpenAI-compatible base (vLLM, SGLang, one-api,
+      // LiteLLM, …). Not the Responses API — private deployments almost never implement it.
+      if (!config.apiUrl?.trim()) {
+        throw new Error(
+            "openai-compatible models require an apiUrl (the OpenAI-compatible API root, " +
+            "usually ending in /v1).");
+      }
+      // Conservative compat: pi's detectCompat() treats unknown hosts as official OpenAI and
+      // would emit store / developer-role / reasoning_effort fields that private endpoints reject.
+      const compat: OpenAICompletionsCompat = {
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        supportsReasoningEffort: false,
+        supportsLongCacheRetention: false,
+      };
+      return makeHandle({
+        model: {
+          id: config.model,
+          name: catalog?.name ?? config.model,
+          api: "openai-completions",
+          provider: "openai-compatible",
+          baseUrl: stripTrailingSlashes(config.apiUrl),
+          reasoning: true,
+          input: catalog?.input ?? ["text", "image"],
+          cost: catalog?.cost ?? ZERO_COST,
+          ...window,
+          compat,
+        },
+        ...(config.apiToken === ""
+            ? { apiKey: "unused", headers: { Authorization: null } }
+            : { apiKey: config.apiToken }),
+        sessionAffinity,
+      });
+    }
     default:
       config.provider satisfies never;
       throw new Error(`Unknown provider "${config.provider}".`);

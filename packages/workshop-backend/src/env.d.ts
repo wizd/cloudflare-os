@@ -26,6 +26,18 @@ declare global {
       // Note: outside gateway mode, Workers AI (provider "cloudflare") is BYOK like every other
       // provider -- the account ID and API token live in the user's model config, not in env.
 
+      // Built-in default LLM: a deployment-wide OpenAI-compatible endpoint offered to every user
+      // without BYOK. Enabled only when BOTH DEFAULT_LLM_BASE_URL and DEFAULT_LLM_MODEL are set.
+      // Always routed direct (never through Cloudflare AI Gateway) — the base URL is the
+      // deployment's own origin (vLLM, SGLang, one-api, LiteLLM, …). Users can still add their
+      // own keys via the AI Providers UI.
+      DEFAULT_LLM_BASE_URL?: string;       // OpenAI-compatible API root, usually ending in /v1
+      DEFAULT_LLM_MODEL?: string;          // Model id sent to the endpoint (also the built-in model id)
+      DEFAULT_LLM_MODEL_NAME?: string;     // Optional display name; defaults to DEFAULT_LLM_MODEL
+      DEFAULT_LLM_API_KEY?: string;        // Optional; empty/unset sends no Authorization header
+      DEFAULT_LLM_CONTEXT_WINDOW?: string; // Optional positive int; default 128000
+      DEFAULT_LLM_MAX_TOKENS?: string;     // Optional positive int; default 4096
+
       // Blueprint storage bindings.
       BLUEPRINTS: KVNamespace;             // Workers KV for blueprint metadata lookup
       BLUEPRINT_CONTENT: R2Bucket;         // R2 bucket for blueprint code snapshots
