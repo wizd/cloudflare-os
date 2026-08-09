@@ -11,6 +11,11 @@ overrides:
   # - @lezer/markdown is a deep transitive of @codemirror/lang-markdown.
   '@types/node': 26.1.0
   '@lezer/markdown': 1.6.4
+  # @cloudflare/vitest-pool-workers@0.18.8 pulls wrangler@4.114 → workerd@1.20260722.1
+  # alongside runtime wrangler@4.119 → workerd@1.20260801.1. Dual workerd binaries
+  # flake Docker `pnpm install` (postinstall: Expected "2026-07-22" but got "2026-08-01").
+  wrangler: 4.119.0
+  workerd: 1.20260801.1
 
 # Reject dependency versions published within this many minutes (24h), matching the
 # CI supply-chain policy so local installs can't commit a too-fresh lockfile.

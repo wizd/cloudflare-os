@@ -9,14 +9,18 @@ FROM node:22.14.0-bookworm-slim
 
 # Chromium powers the local Browser Rendering binding (Gadget PDF export).
 # fonts-* keep CJK / emoji from falling back to tofu boxes in exported PDFs.
-RUN apt-get update \
+# BuildKit cache mounts keep apt indexes/packages across Coolify rebuilds so a
+# slow Debian mirror is less likely to abort the build mid-download.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+  rm -f /etc/apt/apt.conf.d/docker-clean \
+  && apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates \
     chromium \
     fonts-liberation \
     fonts-noto-cjk \
-    fonts-noto-color-emoji \
-  && rm -rf /var/lib/apt/lists/*
+    fonts-noto-color-emoji
 
 # Wrangler probes these names first on Linux; point them at our Docker-safe shim.
 COPY docker/chromium-shim.sh /usr/local/bin/google-chrome
@@ -28,11 +32,16 @@ RUN chmod 755 \
       /usr/local/bin/cloudflare-os-entrypoint \
   && ln -sf /usr/local/bin/google-chrome /usr/local/bin/chromium-browser
 
+# Soften registry flakes that previously corrupted dual-workerd installs.
 ENV CHROME_PATH=/usr/local/bin/google-chrome \
     PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=1 \
     CI=true \
     WRANGLER_SEND_METRICS=false \
-    NODE_ENV=production
+    NODE_ENV=production \
+    npm_config_fetch_retries=5 \
+    npm_config_fetch_retry_mintimeout=20000 \
+    npm_config_fetch_retry_maxtimeout=120000 \
+    PNPM_NETWORK_CONCURRENCY=8
 
 WORKDIR /app
 
@@ -46,7 +55,8 @@ COPY scripts ./scripts
 COPY run-dev-server.js ./
 COPY docker ./docker
 
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
+  pnpm install --frozen-lockfile
 
 # Pre-build the pieces `pnpm serve` needs so container start only regenerates
 # wrangler.dev.jsonc and boots workerd (gatekeeper one-shot UI builds still run
