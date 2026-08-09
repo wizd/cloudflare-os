@@ -1,4 +1,5 @@
-// Configuration for sign-in via authentication gatekeepers (an optional, additive login feature).
+// Configuration for sign-in via authentication gatekeepers (an optional, additive login feature)
+// and optional signup restrictions (SIGNUP_EMAIL_DOMAINS).
 //
 // Authentication is provided by gatekeepers (e.g. "google", "github", "cloudflare") that advertise
 // `providesAuth`. A deployment opts specific gatekeepers into the login UI via the AUTH_GATEKEEPERS
@@ -26,4 +27,35 @@ export function hasAuthGatekeepers(env: Cloudflare.Env): boolean {
 export function isPasswordAuthEnabled(env: Cloudflare.Env): boolean {
   if (env.DISABLE_PASSWORD_AUTH !== "true") return true;
   return !hasAuthGatekeepers(env);
+}
+
+/**
+ * Parse SIGNUP_EMAIL_DOMAINS into a list of lowercased domain names (no leading `@`).
+ *
+ * Accepts `hseri.com,hseri.cn` or `@hseri.com, @hseri.cn`. Empty / unset means no domain
+ * restriction — new accounts may use any verified email (or the legacy username path when SMTP
+ * is also unset).
+ */
+export function getSignupEmailDomains(env: Cloudflare.Env): string[] {
+  const raw = env.SIGNUP_EMAIL_DOMAINS;
+  if (!raw) return [];
+  return raw.split(",")
+      .map(s => s.trim().toLowerCase().replace(/^@/, ""))
+      .filter(Boolean);
+}
+
+/**
+ * Whether a verified email may open a new account under the deployment's domain allowlist.
+ *
+ * Exact match on the domain after `@` (lowercased); subdomains do not match
+ * (`user@mail.hseri.com` is not allowed when the list is just `hseri.com`). When the allowlist
+ * is empty, always returns true.
+ */
+export function isSignupEmailAllowed(env: Cloudflare.Env, email: string): boolean {
+  const domains = getSignupEmailDomains(env);
+  if (domains.length === 0) return true;
+  const at = email.lastIndexOf("@");
+  if (at < 0) return false;
+  const domain = email.slice(at + 1).toLowerCase();
+  return domains.includes(domain);
 }

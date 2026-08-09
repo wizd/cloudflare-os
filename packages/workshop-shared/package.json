@@ -9,6 +9,10 @@
       "types": "./src/api.ts",
       "import": "./src/api.ts"
     },
+    "./account-id": {
+      "types": "./src/account-id.ts",
+      "import": "./src/account-id.ts"
+    },
     "./feature-flags": {
       "types": "./src/feature-flags.ts",
       "import": "./src/feature-flags.ts"

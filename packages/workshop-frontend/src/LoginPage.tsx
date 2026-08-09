@@ -4,6 +4,7 @@ import { RpcStub } from 'capnweb'
 import { PublicApi } from '@gadgets/workshop-shared/api'
 import { Hexagon } from '@phosphor-icons/react'
 import { Input, Button, Banner, Loader } from '@cloudflare/kumo'
+import { normalizeAccountId } from '@gadgets/workshop-shared/account-id'
 import { hashPassword } from './passwordHash'
 import { useServerConfig, useServerConfigError, useSiteName } from './ServerConfigContext'
 import { useDocumentTitle } from './useDocumentTitle'
@@ -35,8 +36,9 @@ export default function LoginPage({ rpcStub, onLoginSuccess }: LoginPageProps) {
     setError(null)
 
     try {
-      const passwordHash = await hashPassword(username, password)
-      const token = await rpcStub.login(username, passwordHash)
+      const accountId = normalizeAccountId(username)
+      const passwordHash = await hashPassword(accountId, password)
+      const token = await rpcStub.login(accountId, passwordHash)
       if (token) {
         localStorage.setItem('authToken', token)
         if (onLoginSuccess) {
@@ -45,7 +47,7 @@ export default function LoginPage({ rpcStub, onLoginSuccess }: LoginPageProps) {
           window.location.reload()
         }
       } else {
-        setError('Invalid username or password')
+        setError('Invalid email or password')
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed')
@@ -84,6 +86,8 @@ export default function LoginPage({ rpcStub, onLoginSuccess }: LoginPageProps) {
 
   const authVendors = serverConfig.authVendors ?? []
   const passwordAuthEnabled = serverConfig.passwordAuthEnabled
+  const showSignupLink = passwordAuthEnabled && serverConfig.signupsEnabled
+  const emailSignupEnabled = serverConfig.emailSignupEnabled
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-kumo-base px-4 relative overflow-hidden">
@@ -112,16 +116,17 @@ export default function LoginPage({ rpcStub, onLoginSuccess }: LoginPageProps) {
 
         {passwordAuthEnabled && (
           <>
-            {/* Username / password form */}
+            {/* Email (or legacy username) / password form */}
             <form onSubmit={handleSubmit} className="space-y-4">
               <Input
-                label="Username"
+                label={emailSignupEnabled ? 'Email' : 'Username'}
+                type={emailSignupEnabled ? 'email' : 'text'}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 autoFocus
                 autoComplete="username"
                 disabled={loading}
-                placeholder="your-username"
+                placeholder={emailSignupEnabled ? 'you@company.com' : 'your-username'}
               />
 
               <Input
@@ -149,12 +154,14 @@ export default function LoginPage({ rpcStub, onLoginSuccess }: LoginPageProps) {
               </Button>
             </form>
 
-            <p className="text-center text-sm text-kumo-subtle mt-6">
-              Don't have an account?{' '}
-              <Link to="/signup" className="text-kumo-brand hover:underline font-medium">
-                Create one
-              </Link>
-            </p>
+            {showSignupLink && (
+              <p className="text-center text-sm text-kumo-subtle mt-6">
+                Don't have an account?{' '}
+                <Link to="/signup" className="text-kumo-brand hover:underline font-medium">
+                  Create one
+                </Link>
+              </p>
+            )}
           </>
         )}
 

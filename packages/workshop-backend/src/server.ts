@@ -4,8 +4,15 @@ import type { JWTPayload } from "jose";
 import { PublicApi, AuthenticatedApi, Overseer, GadgetMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, AiGatewayInfo, AiModelProvider, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, ObserverConfigCallback, BlueprintLibrarySummary, BlueprintPublicInfo, BlueprintUserSummary, BlueprintBindingAssignment, AgentSpawnerConfig, WorkpieceId, BLUEPRINT_SCREENSHOT_PATH_PREFIX, BLUEPRINT_SCREENSHOT_R2_PREFIX, blueprintScreenshotUrl, ServerConfig, CloudflareUsageInfo, CloudflareAccountOption, LoginAttempt, GatekeeperAppInfo, AdminApi, GatekeeperVendorInfo, OutputFormatOffer, ListOutputsResult, createOpenGadgetError, getOpenGadgetErrorCode, OPEN_GADGET_ERROR_CODES } from '@gadgets/workshop-shared/api';
 import type { UiFeatureFlags } from "@gadgets/workshop-shared/feature-flags";
 import { getServerConfig } from "./deployment-config.js";
-import { isPasswordAuthEnabled, getAuthGatekeeperAllowlist } from "./auth/config.js";
+import {
+  isPasswordAuthEnabled,
+  getAuthGatekeeperAllowlist,
+  isSignupEmailAllowed,
+  getSignupEmailDomains,
+} from "./auth/config.js";
+import { getSmtpConfig, isEmailSignupConfigured } from "./auth/smtp-config.js";
 import { getAuthVendorBinding } from "./auth/auth-vendors.js";
+import { sendMail } from "@gadgets/backend-utils/smtp";
 import { getUsageInfo } from "./ai-gateway-billing/limits/usage-checker.js";
 import { listConnectedAccounts, selectAccount } from "./ai-gateway-billing/cloudflare/connection-service.js";
 import { PendingLogin, LoginConnectCallbackImpl } from "./auth/login-flow.js";
@@ -683,11 +690,21 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
       throw new Error("Not authenticated with Access.");
     }
 
-    let email = this.accessPayload.email as string;
+    let email = (this.accessPayload.email as string).trim().toLowerCase();
     let userId = this.users.idFromName(email);
     let stub = this.users.get(userId);
     let signupsEnabled = (await readAdminConfig(this.env)).signupsEnabled;
-    let accountCreated = await stub.authenticateFromCfAccess(email, signupsEnabled);
+    // Domain allowlist only blocks first-time create; existing users always sign in.
+    let allowCreate = signupsEnabled && isSignupEmailAllowed(this.env, email);
+    if (!allowCreate && !(await stub.whoamiIfExists())) {
+      if (!signupsEnabled) {
+        throw new Error("New sign-ups are currently disabled on this deployment.");
+      }
+      const domains = getSignupEmailDomains(this.env);
+      throw new Error(
+          `Sign-up is limited to ${domains.map(d => "@" + d).join(", ")} addresses.`);
+    }
+    let accountCreated = await stub.authenticateFromCfAccess(email, allowCreate);
     if (accountCreated) {
       recordAnalytics(this.ctx, this.env, {
         event_name: "account_created",
@@ -736,6 +753,11 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     if (!isPasswordAuthEnabled(this.env)) {
       throw new Error("Password signup is disabled on this deployment. Use a sign-in option.");
     }
+    // When email-code signup is configured, refuse the legacy username path so clients cannot
+    // bypass the domain allowlist / email verification.
+    if (isEmailSignupConfigured(this.env)) {
+      throw new Error("Use email verification to create an account on this deployment.");
+    }
     if (!(await readAdminConfig(this.env)).signupsEnabled) {
       throw new Error("New signups are currently disabled on this deployment.");
     }
@@ -755,6 +777,102 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     });
 
     return `${username}:${token}`;
+  }
+
+  async startEmailSignup(email: string): Promise<void> {
+    if (this.env.CF_ACCESS_AUD) {
+      throw new Error("This deployment requires Cloudflare Access authentication.");
+    }
+    if (!isPasswordAuthEnabled(this.env)) {
+      throw new Error("Password signup is disabled on this deployment. Use a sign-in option.");
+    }
+    const smtp = getSmtpConfig(this.env);
+    if (!smtp) {
+      throw new Error("Email signup is not configured on this deployment.");
+    }
+    if (!(await readAdminConfig(this.env)).signupsEnabled) {
+      throw new Error("New signups are currently disabled on this deployment.");
+    }
+
+    email = normalizeUsername(email);
+    if (!email.includes("@")) {
+      throw new Error("A valid email address is required.");
+    }
+    if (!isSignupEmailAllowed(this.env, email)) {
+      const domains = getSignupEmailDomains(this.env);
+      throw new Error(
+          `Sign-up is limited to ${domains.map(d => "@" + d).join(", ")} addresses.`);
+    }
+
+    const id = this.users.idFromName(email);
+    const user = this.users.get(id);
+    // Intentionally do not reveal whether the account exists: when startEmailVerification
+    // returns null we skip sending but still succeed from the client's perspective. Timing of
+    // the SMTP round-trip is a residual side channel that is acceptable for an internal platform.
+    const code = await user.startEmailVerification();
+    if (code === null) return;
+
+    try {
+      await sendMail(smtp, {
+        to: email,
+        subject: "Your verification code",
+        text: `Your verification code is ${code}\n\nIt expires in 10 minutes. `
+            + `If you did not request this, you can ignore this email.\n`,
+      });
+    } catch (error) {
+      logger.error("failed to send signup verification email", {
+        event: "auth.signup.email.send.failed",
+        error,
+      });
+      // Client-facing message must not echo SMTP diagnostics (may include host/auth chatter).
+      throw new Error("Could not send verification email. Please try again later.", {
+        cause: error,
+      });
+    }
+  }
+
+  async completeEmailSignup(
+      email: string, code: string, displayName: string, passwordHash: Uint8Array,
+  ): Promise<string | null> {
+    if (this.env.CF_ACCESS_AUD) {
+      throw new Error("This deployment requires Cloudflare Access authentication.");
+    }
+    if (!isPasswordAuthEnabled(this.env)) {
+      throw new Error("Password signup is disabled on this deployment. Use a sign-in option.");
+    }
+    if (!isEmailSignupConfigured(this.env)) {
+      throw new Error("Email signup is not configured on this deployment.");
+    }
+    if (!(await readAdminConfig(this.env)).signupsEnabled) {
+      throw new Error("New signups are currently disabled on this deployment.");
+    }
+
+    email = normalizeUsername(email);
+    if (!email.includes("@")) {
+      throw new Error("A valid email address is required.");
+    }
+    if (!isSignupEmailAllowed(this.env, email)) {
+      const domains = getSignupEmailDomains(this.env);
+      throw new Error(
+          `Sign-up is limited to ${domains.map(d => "@" + d).join(", ")} addresses.`);
+    }
+    if (!/^\d{6}$/.test(code.trim())) {
+      throw new Error("Enter the 6-digit verification code.");
+    }
+
+    const id = this.users.idFromName(email);
+    const user = this.users.get(id);
+    const name = displayName.trim() || email.split("@")[0];
+    const token = await user.completeEmailVerification(email, name, passwordHash, code);
+    if (!token) return null;
+
+    recordAnalytics(this.ctx, this.env, {
+      event_name: "account_created",
+      user_id: id.toString(),
+      source: "email_signup",
+    });
+
+    return `${email}:${token}`;
   }
 
   async getBlueprint(id: string): Promise<BlueprintPublicInfo | null> {

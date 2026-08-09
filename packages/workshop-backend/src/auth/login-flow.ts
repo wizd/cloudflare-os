@@ -24,6 +24,7 @@ import { GatekeeperConnectCallback, GatekeeperUser } from "@gadgets/workshop-sha
 import { createWorkshopLogger } from "../observability";
 import { CLOUDFLARE_VENDOR_ID } from "../user.js";
 import { readAdminConfig } from "../admin-config.js";
+import { getSignupEmailDomains, isSignupEmailAllowed } from "./config.js";
 
 const logger = createWorkshopLogger("workshop.auth");
 
@@ -95,20 +96,39 @@ export class LoginConnectCallbackImpl
     // returns — no explicit disposal needed. We read the verified email to resolve/create the user.
     // The email's local-part seeds the initial display name, like the Cloudflare Access flow.
     try {
-      const email = await account.getAuthenticatedEmail();
-      if (!email) {
+      const rawEmail = await account.getAuthenticatedEmail();
+      if (!rawEmail) {
         loginLogger.info("gatekeeper login finished", {
           event: "gatekeeper.login.finished", outcome: "no_email",
         });
         await pending.fail("This account has no verified email, so it can't be used to sign in.");
         return;
       }
+      const email = rawEmail.trim().toLowerCase();
       const userStub = this.ctx.exports.UserDurableObject.get(
           this.ctx.exports.UserDurableObject.idFromName(email));
-      // Closed signups block first-time account creation here too (not just password signup); an
-      // existing user signing in is unaffected.
+      // Closed signups and the domain allowlist both block first-time create only; an existing
+      // user signing in is unaffected. Distinguish the two refusal reasons for the UI.
       const signupsEnabled = (await readAdminConfig(this.env)).signupsEnabled;
-      const secret = await userStub.loginOrCreateViaGatekeeper(email, signupsEnabled);
+      const domainAllowed = isSignupEmailAllowed(this.env, email);
+      const allowCreate = signupsEnabled && domainAllowed;
+      if (!allowCreate && !(await userStub.whoamiIfExists())) {
+        if (!signupsEnabled) {
+          loginLogger.info("gatekeeper login finished", {
+            event: "gatekeeper.login.finished", outcome: "signups_disabled",
+          });
+          await pending.fail("New sign-ups are currently disabled on this deployment.");
+          return;
+        }
+        loginLogger.info("gatekeeper login finished", {
+          event: "gatekeeper.login.finished", outcome: "email_domain_rejected",
+        });
+        const domains = getSignupEmailDomains(this.env);
+        await pending.fail(
+            `Sign-up is limited to ${domains.map(d => "@" + d).join(", ")} addresses.`);
+        return;
+      }
+      const secret = await userStub.loginOrCreateViaGatekeeper(email, allowCreate);
       if (secret === null) {
         loginLogger.info("gatekeeper login finished", {
           event: "gatekeeper.login.finished", outcome: "signups_disabled",

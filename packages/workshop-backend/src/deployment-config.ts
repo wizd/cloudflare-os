@@ -4,7 +4,12 @@
 
 import { AuthVendorInfo, ServerConfig } from "@gadgets/workshop-shared/api";
 import { createWorkshopLogger } from "./observability";
-import { getAuthGatekeeperAllowlist, isPasswordAuthEnabled } from "./auth/config.js";
+import {
+  getAuthGatekeeperAllowlist,
+  getSignupEmailDomains,
+  isPasswordAuthEnabled,
+} from "./auth/config.js";
+import { isEmailSignupConfigured } from "./auth/smtp-config.js";
 import { isCloudflareLimitsEnabled } from "./ai-gateway-billing/config.js";
 import { getAuthVendorBinding } from "./auth/auth-vendors.js";
 import { readAdminConfig } from "./admin-config.js";
@@ -45,9 +50,25 @@ export async function getServerConfig(env: Cloudflare.Env): Promise<ServerConfig
     readAdminConfig(env),
     getAuthVendors(env),
   ]);
+  const signupEmailDomains = getSignupEmailDomains(env);
+  const emailSignupEnabled = isEmailSignupConfigured(env);
+  // Domain allowlist with no way to satisfy it (no SMTP, no auth gatekeeper, no CF Access) is a
+  // misconfiguration that silently blocks every signup — surface it rather than fail open.
+  if (signupEmailDomains.length > 0
+      && !emailSignupEnabled
+      && authVendors.length === 0
+      && !env.CF_ACCESS_AUD) {
+    logger.error("signup email domains configured with no signup channel", {
+      event: "auth.signup.domains.misconfigured",
+      domainCount: signupEmailDomains.length,
+    });
+  }
+
   return {
     authVendors,
     passwordAuthEnabled: isPasswordAuthEnabled(env),
+    emailSignupEnabled,
+    signupEmailDomains,
     cloudflareLimitsEnabled: isCloudflareLimitsEnabled(env),
     signupsEnabled: config.signupsEnabled,
     siteName: config.siteName,

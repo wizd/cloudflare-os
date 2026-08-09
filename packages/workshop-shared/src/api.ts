@@ -97,8 +97,26 @@ export interface PublicApi extends RpcTarget {
   //
   // See login() (above) for an explanation of the password hashing algorithm.
   //
-  // This API may be disabled when the server uses SSO for authentication.
+  // This API may be disabled when the server uses SSO for authentication, or when email-code
+  // signup is configured (see `ServerConfig.emailSignupEnabled`) — use startEmailSignup /
+  // completeEmailSignup instead.
   createAccount(username: string, displayName: string, passwordHash: Uint8Array)
+      : Promise<string | null>;
+
+  /**
+   * Begin email-code signup: send a 6-digit verification code to `email` (when SMTP and any
+   * configured domain allowlist permit it). Always resolves on success from the client's point of
+   * view, including when the email is already registered (no account-status leak). Throws on
+   * closed signups, disallowed domains, cooldown, or mail-send failures.
+   */
+  startEmailSignup(email: string): Promise<void>;
+
+  /**
+   * Finish email-code signup with the verification code and a client-side password hash.
+   * Returns a session token (`email:secret`) or null if the account already exists.
+   * See login() for the password hashing algorithm (salt with the normalized email).
+   */
+  completeEmailSignup(email: string, code: string, displayName: string, passwordHash: Uint8Array)
       : Promise<string | null>;
 
   // Fetch blueprint metadata by ID. Returns null if the blueprint doesn't exist. No
@@ -856,6 +874,19 @@ export type ServerConfig = {
   // (DISABLE_PASSWORD_AUTH) to be OAuth-only. Forced true if no auth vendor is configured, to avoid
   // locking everyone out.
   passwordAuthEnabled: boolean;
+
+  /**
+   * Whether email-code signup is available (SMTP is configured). When true, the signup page uses
+   * startEmailSignup / completeEmailSignup instead of createAccount. Independent of
+   * `signupsEnabled` (admin can still close signups).
+   */
+  emailSignupEnabled: boolean;
+
+  /**
+   * Domains allowed for new account emails (from SIGNUP_EMAIL_DOMAINS). Empty means unrestricted.
+   * Intended for UI copy such as "use your @hseri.com address" — not a secret.
+   */
+  signupEmailDomains: string[];
 
   // Whether the optional Cloudflare free-tier limits + top-up flow is enabled. When false (the
   // default, e.g. self-hosted), usage is unlimited and the credits UI is hidden.

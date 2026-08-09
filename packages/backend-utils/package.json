@@ -19,6 +19,10 @@
     "./error-reporting": {
       "types": "./src/error-reporting.ts",
       "import": "./src/error-reporting.ts"
+    },
+    "./smtp": {
+      "types": "./src/smtp.ts",
+      "import": "./src/smtp.ts"
     }
   },
   "scripts": {

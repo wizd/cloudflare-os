@@ -71,6 +71,23 @@ declare global {
       // on to avoid locking everyone out).
       DISABLE_PASSWORD_AUTH?: string;
 
+      // Comma-separated email domains allowed for new account creation (e.g. "hseri.com,hseri.cn").
+      // Exact match on the domain after `@`; subdomains do not match. Empty / unset = unrestricted.
+      // Applies to email-code signup, OAuth first login, and Cloudflare Access first login. Existing
+      // accounts always remain able to sign in. Env-driven (not AdminConfig) so a compromised admin
+      // session cannot widen the allowlist.
+      SIGNUP_EMAIL_DOMAINS?: string;
+
+      // Optional SMTP submission for email-code signup. All four of SMTP_HOST / SMTP_USER /
+      // SMTP_PASS / EMAIL_FROM must be set to enable the flow; otherwise createAccount (username)
+      // remains the signup path. Prefer secrets for SMTP_PASS in production.
+      SMTP_HOST?: string;
+      SMTP_PORT?: string;      // default 465
+      SMTP_SECURE?: string;    // "true"/"false"; default true when port is 465
+      SMTP_USER?: string;
+      SMTP_PASS?: string;
+      EMAIL_FROM?: string;     // RFC 5322 From, e.g. "Name <noreply@example.com>"
+
       // Enables the Cloudflare free-tier limits + top-up flow when set to "true".
       ENABLE_CLOUDFLARE_LIMITS?: string;
 

@@ -82,10 +82,12 @@ default; if you terminate TLS elsewhere, forward `Host` and the WebSocket upgrad
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `PUBLIC_BASE_URL` | Yes for public access | entrypoint ← `SERVICE_URL_OS_8787` | Public origin (`https://os.example.com`). Seeds every gatekeeper `BASE_URL` and the Context Library `sharingDomain`. |
-| `ADMINS` | No | `admin` | Comma-separated (or JSON array) usernames allowed to use `/admin` after signup. |
+| `ADMINS` | No | `admin` | Comma-separated (or JSON array) account ids allowed to use `/admin` after signup. Use emails when email-code signup or OAuth is enabled (e.g. `you@hseri.com`). |
 | `PORT` | No | `8787` | Host port mapping for plain Compose only. |
 | `AUTH_GATEKEEPERS` | No | _(unset)_ | Comma-separated vendor ids enabled for "Continue with …" sign-in (`github`, `google`, `cloudflare`, …). See [oauth-signin.md](oauth-signin.md). |
 | `DISABLE_PASSWORD_AUTH` | No | unset / password on | Set `true` only together with a non-empty `AUTH_GATEKEEPERS`. |
+| `SIGNUP_EMAIL_DOMAINS` | No | _(unset)_ | Comma-separated domains allowed for **new** accounts (`hseri.com,hseri.cn`). Exact match; existing users can always sign in. |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` / `SMTP_USER` / `SMTP_PASS` / `EMAIL_FROM` | For email-code signup | — | Enables 6-digit email verification signup. Prefer secrets for `SMTP_PASS`. See [oauth-signin.md](oauth-signin.md). |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | For GitHub connector / login | — | Injected into `gatekeeper-github`. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | For Google | — | Injected into `gatekeeper-google`. |
 | `CLOUDFLARE_OAUTH_CLIENT_ID` / `CLOUDFLARE_OAUTH_CLIENT_SECRET` | For Cloudflare | — | Injected into `gatekeeper-cloudflare`. |

@@ -1,6 +1,7 @@
 import { RpcStub } from "capnweb";
 import { GadgetMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, SUGGESTED_MODELS, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, GadgetMetadata, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, BlueprintOutput, OutputSummary, WorkpieceId, ListOutputsResult } from '@gadgets/workshop-shared/api';
 import { Gatekeeper, GatekeeperUser, GatekeeperUserVerifier, GatekeeperVendor, AccountDescription, VendorDescription, GatekeeperConnectCallback, SupportedResource, ResourceConfiguratorFrame, AppUiContext, GatekeeperUiFrame } from "@gadgets/workshop-shared/gatekeeper";
+import { normalizeAccountId, isEmailAccountId } from "@gadgets/workshop-shared/account-id";
 import { shouldAutoProvisionAccount, ambientGatekeeperMode } from "./provisioning-policy.js";
 import { CloudflareGatekeeperUser } from "@gadgets/workshop-shared/cloudflare-gatekeeper";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
@@ -215,9 +216,30 @@ function makeUserStorage(storage: DurableObjectStorage) {
       //
       // null = password disabled (e.g. because some other auth mechanism is used)
       passwordHashHash: <Uint8Array | null>null,
+
+      // In-flight email-code signup for this (not-yet-created) account. Cleared on successful
+      // create. Abandoned pending records are left in place (tens of bytes) and overwritten on the
+      // next attempt for the same email — no alarm cleanup.
+      pendingSignup: <PendingSignupRecord | null>null,
     }
   });
 }
+
+// Email verification challenge stored on the User DO while signup is in progress.
+type PendingSignupRecord = {
+  codeHash: Uint8Array;
+  expiresAt: number;   // unix ms
+  attempts: number;
+  sentAt: number;      // unix ms of the most recent send (cooldown)
+  windowStart: number; // unix ms of the current hourly window
+  sentCount: number;   // sends in the current hourly window
+};
+
+const SIGNUP_CODE_TTL_MS = 10 * 60 * 1000;
+const SIGNUP_CODE_COOLDOWN_MS = 60 * 1000;
+const SIGNUP_CODE_MAX_ATTEMPTS = 5;
+const SIGNUP_CODE_HOURLY_LIMIT = 5;
+const SIGNUP_CODE_WINDOW_MS = 60 * 60 * 1000;
 
 type UserStorage = ReturnType<typeof makeUserStorage>;
 
@@ -382,6 +404,91 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     this.storage.passwordHashHash.put(passwordHashHash);
 
     return this.#newSessionToken();
+  }
+
+  /**
+   * Begin (or refresh) an email-code signup challenge for this DO.
+   *
+   * Returns the plaintext 6-digit code for the caller to send over SMTP, or `null` when the
+   * account already exists (caller should silently skip sending so signup status isn't leaked).
+   * Throws on cooldown / hourly quota violations.
+   */
+  async startEmailVerification(): Promise<string | null> {
+    if (this.storage.created.get()) {
+      return null;
+    }
+
+    const now = Date.now();
+    const prev = this.storage.pendingSignup.get();
+    let windowStart = prev?.windowStart ?? now;
+    let sentCount = prev?.sentCount ?? 0;
+    if (now - windowStart >= SIGNUP_CODE_WINDOW_MS) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (prev && now - prev.sentAt < SIGNUP_CODE_COOLDOWN_MS) {
+      throw new Error("Please wait a moment before requesting another code.");
+    }
+    if (sentCount >= SIGNUP_CODE_HOURLY_LIMIT) {
+      throw new Error("Too many verification emails. Try again later.");
+    }
+
+    // 6-digit code, cryptographically random, zero-padded.
+    const codeNum = crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000;
+    const code = codeNum.toString().padStart(6, "0");
+    const codeHash = new Uint8Array(await crypto.subtle.digest(
+        "SHA-256", new TextEncoder().encode(code)));
+
+    this.storage.pendingSignup.put({
+      codeHash,
+      expiresAt: now + SIGNUP_CODE_TTL_MS,
+      attempts: 0,
+      sentAt: now,
+      windowStart,
+      sentCount: sentCount + 1,
+    });
+    return code;
+  }
+
+  /**
+   * Finish email-code signup: verify the code, create the account, clear the pending challenge.
+   * Returns a session secret, or null if the account already exists.
+   */
+  async completeEmailVerification(
+      email: string, displayName: string, passwordHash: Uint8Array, code: string,
+  ): Promise<string | null> {
+    if (this.storage.created.get()) {
+      return null;
+    }
+
+    const pending = this.storage.pendingSignup.get();
+    if (!pending) {
+      throw new Error("No verification code pending. Request a new one.");
+    }
+    const now = Date.now();
+    if (now > pending.expiresAt) {
+      this.storage.pendingSignup.put(null);
+      throw new Error("Verification code expired. Request a new one.");
+    }
+    if (pending.attempts >= SIGNUP_CODE_MAX_ATTEMPTS) {
+      this.storage.pendingSignup.put(null);
+      throw new Error("Too many incorrect attempts. Request a new code.");
+    }
+
+    const submitted = new Uint8Array(await crypto.subtle.digest(
+        "SHA-256", new TextEncoder().encode(code.trim())));
+    if (!bytesEqual(submitted, pending.codeHash)) {
+      pending.attempts += 1;
+      if (pending.attempts >= SIGNUP_CODE_MAX_ATTEMPTS) {
+        this.storage.pendingSignup.put(null);
+        throw new Error("Too many incorrect attempts. Request a new code.");
+      }
+      this.storage.pendingSignup.put(pending);
+      throw new Error("Incorrect verification code.");
+    }
+
+    this.storage.pendingSignup.put(null);
+    return this.createAccount(email, displayName, passwordHash);
   }
 
   // Log in via an authentication gatekeeper, creating the account on first use. The user DO is keyed
@@ -1713,8 +1820,20 @@ export class GatekeeperConnectCallbackImpl
   }
 }
 
+/**
+ * Normalize a password-login identifier. Emails are accepted as-is (after trim/lowercase);
+ * legacy usernames must match `^[a-z][a-z0-9_]*$`.
+ */
 export function normalizeUsername(username: string) {
-  username = username.toLowerCase();
+  username = normalizeAccountId(username);
+
+  if (isEmailAccountId(username)) {
+    // Minimal shape check; domain allowlisting happens at the signup gate, not here.
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username)) {
+      throw new Error("Invalid email address.");
+    }
+    return username;
+  }
 
   if (!username.match(/^[a-z][a-z0-9_]*$/)) {
     throw new Error("Invalid username. Must be alphanumeric starting with a letter.")

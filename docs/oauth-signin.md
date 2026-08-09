@@ -59,7 +59,31 @@ AUTH_GATEKEEPERS=cloudflare,google,github   # which gatekeepers may sign users i
 
 # Optional: gatekeeper sign-in only (hide username/password).
 DISABLE_PASSWORD_AUTH=true
+
+# Optional: restrict first-time account creation to company email domains (exact match; no subdomains).
+SIGNUP_EMAIL_DOMAINS=hseri.com,hseri.cn
+
+# Optional: email-code signup (6-digit code over SMTP). When SMTP is configured, the signup page
+# uses verified email as the account key (same namespace as OAuth / Cloudflare Access). Prefer
+# secrets for SMTP_PASS in production. ADMINS should list admin emails when this path is used.
+SMTP_HOST=smtp.example.com
+SMTP_PORT=465
+SMTP_SECURE=true
+SMTP_USER=noreply@example.com
+SMTP_PASS=...
+EMAIL_FROM=My App <noreply@example.com>
 ```
+
+### Email-code signup and domain allowlist
+
+`SIGNUP_EMAIL_DOMAINS` applies to **new** accounts only (email-code signup, OAuth first login, and
+Cloudflare Access first login). Existing accounts always remain able to sign in. The setting is
+env-driven (not AdminConfig) so a compromised admin session cannot widen the allowlist.
+
+When `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` / `EMAIL_FROM` are all set, password signup switches
+from the legacy username form to a two-step email verification flow. The verification challenge
+lives on the email-keyed `UserDurableObject` (no separate Durable Object). Legacy `createAccount`
+is refused while SMTP is configured so clients cannot bypass verification.
 
 OAuth app credentials live on the **gatekeeper Workers**, not the backend. Register each gatekeeper's
 OAuth app with its own redirect URI:
@@ -82,10 +106,12 @@ In local dev, `run-dev-server.js` seeds each gatekeeper's `CLIENT_ID`/`CLIENT_SE
 
 ```
 auth/
-├── config.ts         # AUTH_GATEKEEPERS allowlist; password-auth toggle
+├── config.ts         # AUTH_GATEKEEPERS allowlist; password-auth toggle; SIGNUP_EMAIL_DOMAINS
+├── smtp-config.ts     # SMTP_* / EMAIL_FROM → email-code signup availability
 ├── auth-vendors.ts    # GATEKEEPER_<NAME> binding lookup helpers
 └── login-flow.ts      # PendingLogin DO + LoginConnectCallbackImpl
 ```
 
-Client-side: `ServerConfigContext` exposes `authVendors` and `passwordAuthEnabled`;
-`components/auth/OAuthButtons` renders the sign-in options (pop-up + `attempt.wait()`).
+Client-side: `ServerConfigContext` exposes `authVendors`, `passwordAuthEnabled`,
+`emailSignupEnabled`, and `signupEmailDomains`; `components/auth/OAuthButtons` renders the
+sign-in options (pop-up + `attempt.wait()`).
