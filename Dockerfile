@@ -9,18 +9,17 @@ FROM node:22.14.0-bookworm-slim
 
 # Chromium powers the local Browser Rendering binding (Gadget PDF export).
 # fonts-* keep CJK / emoji from falling back to tofu boxes in exported PDFs.
-# BuildKit cache mounts keep apt indexes/packages across Coolify rebuilds so a
-# slow Debian mirror is less likely to abort the build mid-download.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-  rm -f /etc/apt/apt.conf.d/docker-clean \
-  && apt-get update \
+# Keep this layer simple (no BuildKit apt cache mounts): Coolify's helper-based
+# compose builds have aborted mid-`apt-get` when concurrent builds contended on
+# locked apt caches. Layer caching of this RUN still works across unchanged Dockerfiles.
+RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates \
     chromium \
     fonts-liberation \
     fonts-noto-cjk \
-    fonts-noto-color-emoji
+    fonts-noto-color-emoji \
+  && rm -rf /var/lib/apt/lists/*
 
 # Wrangler probes these names first on Linux; point them at our Docker-safe shim.
 COPY docker/chromium-shim.sh /usr/local/bin/google-chrome
