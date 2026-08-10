@@ -1,7 +1,7 @@
 // Admin Users panel: enumerable account directory maintained in AdminSettings.
 // Accounts appear on create and are backfilled the next time an existing user signs in.
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, DropdownMenu, Input, useKumoToastManager } from '@cloudflare/kumo'
 import { DotsThree, Prohibit, CheckCircle, SignOut } from '@phosphor-icons/react'
 import type { AdminApi, AdminUser, AdminUserAuthSource } from '@gadgets/workshop-shared/api'
@@ -34,6 +34,12 @@ function formatWhen(d: Date): string {
 
 export default function AdminUsersPanel({ admin }: { admin: RpcStub<AdminApi> }) {
   const toasts = useKumoToastManager()
+  // useKumoToastManager() returns a new object every render; putting it in a load-effect
+  // dependency would refetch forever. Keep the latest manager in a ref instead.
+  const toastsRef = useRef(toasts)
+  toastsRef.current = toasts
+  const loadedOnce = useRef(false)
+
   const [users, setUsers] = useState<AdminUser[]>([])
   const [nextCursor, setNextCursor] = useState<string | undefined>()
   const [loading, setLoading] = useState(true)
@@ -42,22 +48,30 @@ export default function AdminUsersPanel({ admin }: { admin: RpcStub<AdminApi> })
   const [query, setQuery] = useState('')
   const [confirmDisable, setConfirmDisable] = useState<AdminUser | null>(null)
 
-  const loadFirst = useCallback(async () => {
-    setLoading(true)
+  const loadFirst = useCallback(async (isCancelled?: () => boolean) => {
+    // Keep the current table visible during refresh; only the first visit shows Loading.
+    if (!loadedOnce.current) setLoading(true)
     try {
       const page = await admin.listUsers({ limit: PAGE_SIZE })
+      if (isCancelled?.()) return
       setUsers(page.users)
       setNextCursor(page.nextCursor)
+      loadedOnce.current = true
     } catch (err) {
+      if (isCancelled?.()) return
       console.error('Failed to list users:', err)
-      toasts.add({ title: "Couldn't load users", variant: 'error' })
+      toastsRef.current.add({ title: "Couldn't load users", variant: 'error' })
     } finally {
-      setLoading(false)
+      if (!isCancelled?.()) setLoading(false)
     }
-  }, [admin, toasts])
+  }, [admin])
 
   useEffect(() => {
-    void loadFirst()
+    let cancelled = false
+    void loadFirst(() => cancelled)
+    return () => {
+      cancelled = true
+    }
   }, [loadFirst])
 
   const loadMore = async () => {
@@ -69,7 +83,7 @@ export default function AdminUsersPanel({ admin }: { admin: RpcStub<AdminApi> })
       setNextCursor(page.nextCursor)
     } catch (err) {
       console.error('Failed to load more users:', err)
-      toasts.add({ title: "Couldn't load more users", variant: 'error' })
+      toastsRef.current.add({ title: "Couldn't load more users", variant: 'error' })
     } finally {
       setLoadingMore(false)
     }
@@ -81,10 +95,10 @@ export default function AdminUsersPanel({ admin }: { admin: RpcStub<AdminApi> })
     try {
       await op()
       await loadFirst()
-      toasts.add({ title: okTitle, variant: 'success' })
+      toastsRef.current.add({ title: okTitle, variant: 'success' })
     } catch (err) {
       console.error('User admin action failed:', err)
-      toasts.add({
+      toastsRef.current.add({
         title: err instanceof Error ? err.message : "Couldn't update user",
         variant: 'error',
       })
